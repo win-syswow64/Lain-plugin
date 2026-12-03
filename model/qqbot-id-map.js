@@ -834,6 +834,7 @@ class QQBotIdMap {
       if (typeof e.group?.pickMember !== 'function') {
         e.group.pickMember = userId => bot?.pickMember?.(groupQQ, userId) || {}
       }
+      if (e.member && typeof e.replyPrivate === 'function') e.member.sendMsg = e.replyPrivate
     } else if (qq) {
       const pickedFriend = typeof bot?.pickFriend === 'function' ? bot.pickFriend(qq) : null
       // 入站 C2C 的 friend 带有 msg_id 被动回复上下文，不能被 QQ 侧
@@ -916,7 +917,7 @@ class QQBotIdMap {
         raw: bot?.adapter || qqbotBot?.adapter
       }
       wrapper.qqbot_bot = qqbotBot || bot?.qqbot_bot || null
-      for (const method of ['sendGroupCard', 'sendPrivateCard', 'getGroupInfo', 'getUserInfo', 'getFriendInfo', 'getStrangerInfo', 'pickMember', 'getGroupMemberList', 'getGroupMemberInfo', 'setGroupKick',
+      for (const method of ['sendGroupCard', 'sendPrivateCard', 'replyGroupPrivate', 'getGroupInfo', 'getUserInfo', 'getFriendInfo', 'getStrangerInfo', 'pickMember', 'getGroupMemberList', 'getGroupMemberInfo', 'setGroupKick',
         'getGroupMemberPage', 'removeGroupMembers', 'getGroupBlacklist', 'getGroupBlacklistPage', 'setGroupMemberBlacklist']) {
         if (typeof qqbotBot?.[method] === 'function') wrapper[method] = qqbotBot[method].bind(qqbotBot)
       }

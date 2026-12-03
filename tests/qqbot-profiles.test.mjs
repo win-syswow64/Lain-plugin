@@ -131,6 +131,8 @@ test('ICQQ source events cannot overwrite official sender fields or hide profile
   const e = { self_id: app, bot: Bot[app], user_id: prefixed('MEMBER'), user_openid: 'MEMBER', group_id: prefixed('GROUP'), group_openid: 'GROUP',
     message_type: 'group', post_type: 'message', message_id: 'MESSAGE', raw_message: '你好', message: [{ type: 'text', text: '你好' }],
     sender: { ...official }, qqbot_sender: { ...official }, member: adapter.member('GROUP', 'MEMBER'), group: adapter.pickGroup('GROUP') }
+  const privateReplies = []
+  e.replyPrivate = async content => { privateReplies.push(content) }
   QQBotIdMap.applyQQMapping(e, { qq: 10001, group_qq: 20001, qq_self_id: 30001,
     source_event: { sender: { nickname: '旧昵称', card: '旧名片' }, member: { nickname: '旧昵称' }, group: {} } })
   assert.equal(e.sender.nickname, '官方昵称')
@@ -141,6 +143,8 @@ test('ICQQ source events cannot overwrite official sender fields or hide profile
   assert.equal(e.group.union_group_openid, 'UNION_GROUP')
   assert.equal(e.getAvatarUrl(), official.avatar)
   assert.equal(typeof e.group.renew, 'function')
+  await e.member.sendMsg('私聊回复')
+  assert.deepEqual(privateReplies, ['私聊回复'])
   assert.equal(Bot[30001].gml.get(20001).get(10001).avatar, official.avatar)
 })
 

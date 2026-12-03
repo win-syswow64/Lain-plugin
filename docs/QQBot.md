@@ -2,7 +2,7 @@
 
 本文按 QQ 机器人官方“启动接入”文档同步，并补充 Lain-plugin 当前支持的群聊、C2C 私聊和配置方式。
 
-> 本文于 **2026-11-17** 对照官方[变更记录](https://bot.q.qq.com/wiki/develop/api-v2/changelog.html)核对，已适配 **2026-11-16** 的用户资料、昵称、头像、群内昵称及群统一标识更新。接入流程见官方[启动接入](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/getting-started.html)。
+> 本文于 **2026-12-03** 对照官方[变更记录](https://bot.q.qq.com/wiki/develop/api-v2/changelog.html)核对，已适配 **2026-11-17** 的群消息私聊回复与回复限制调整，以及 **2026-11-27** 的群撤回错误码更新。此前的用户资料、昵称、头像、群内昵称及群统一标识更新继续支持。接入流程见官方[启动接入](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/getting-started.html)。
 
 ## 官方接入准备
 
@@ -393,6 +393,37 @@ QQ 机器人 C2C 私聊使用 `user_openid`，群聊使用 `member_openid`。两
 
 需要私聊身份转译时，在与机器人单聊中发送 `#绑定qq<自己的QQ号>`，并用 `#绑定机器人qq<机器人QQ号>` 建立机器人身份映射。后续私聊事件会保留 `e.user_openid` 和 QQBot 回复接口，同时提供数字 `e.user_id`、`e.self_id`、ICQQ 风格的 `e.sender` 和 `e.friend`。如果 C2C 与群聊使用同一个 OpenID，已有群用户映射也可在收到私聊时复用；如果 OpenID 不同，需要在私聊里单独绑定。两侧适配器都收到同一条已映射私聊消息时，转译层会按发送者、正文和时间窗口去重。
 
+### 用群消息私聊回复发送者（2026-11-17）
+
+官方现在允许将真实群消息事件的 `d.id` 作为单聊消息接口的 `msg_id`，私聊回复该消息的发送者。**发送者必须已经添加机器人为好友**。这是使用群消息锚点的被动回复，群内与私聊共用同一条消息的有效期和次数，详见[发送单聊消息](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages.post.html)及[发送群聊消息](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html)。
+
+```js
+// e 来自 GROUP_AT_MESSAGE_CREATE 或 GROUP_MESSAGE_CREATE。
+await e.replyPrivate('这是对你刚才群消息的私聊回复。')
+
+// ICQQ 兼容入口：只发给当前入站群消息的发送者，保留同一个群消息 msg_id。
+await e.member.sendMsg('查询结果已发到私聊。')
+
+// Bot 级入口同样需要真实群消息事件；e 可以已经过 ICQQ 身份转译。
+await Bot['你的AppID'].replyGroupPrivate(e, [segment.image(imageBuffer)])
+```
+
+这些入口复用普通私聊发送链路，支持文字、Markdown、图文卡片、按钮及文件/图片/视频/语音分流。`e.reply()` 仍回复群内；群事件不会因此获得 `e.friend`。脱离入站消息上下文的 `Bot[appid].pickFriend(id).sendMsg()` 仍按主动消息发送，不会自动借用其他人的群消息 ID。`e.member.sendMsg()` 仅在当前群消息事件对象上带有此被动回复上下文，从 `pickMember()` 单独取得的对象不附带群消息锚点。
+
+适配器在接收消息时捕获官方消息 ID、发送者 OpenID、群 OpenID 和时间，避免 ICQQ 形状转换后的 ID 或被引用消息替换回复锚点。若已通过明确 QQ 绑定关联到该发送者的 C2C OpenID，则优先使用该 C2C 身份；否则携带原始群发送者标识尝试新接口，由平台验证好友关系和发送者身份。此过程不创建 C2C 绑定、不更改其他成员的身份，也不会在失败后转发给其他人或改为主动消息。按钮交互事件和进退群通知不能冒充真实群消息使用该入口。
+
+| 入站消息来源 | 被动回复有效期 | 每条消息可回复次数 |
+| --- | --- | --- |
+| 群消息，通常情况 | 60 分钟 | 群内与私聊合计 5 次 |
+| 群消息，机器人开发者（机器人账号的管理员）为该群群主或管理员 | 60 分钟 | 群内与私聊合计 50 次 |
+| 普通 C2C 入站消息 | 60 分钟 | 4 次 |
+
+**50 次条件判断的是机器人开发者的群身份，不是机器人自身是否为群管理员**。现有 `bot_state.member_role` 不足以判定该条件，适配器不据此人为限制为 5 次，也不承诺所有群都可回复 50 次；平台统一校验实际配额。每个拆分后实际发送的消息按平台规则消耗额度。入站消息去重缓存同步延长为 60 分钟，防止同一事件在较晚重投时再次执行插件。
+
+`40054004` / `40184001` 会提示先添加机器人好友；`40034024` 提示消息 ID 无效或目标不是发送者；`40034005` / `304103` 提示消息已过期；`40034128` 提示有效期或群内/私聊共享次数超限；`40054013` 提示用户已拒收消息。上述异常保留 `.code`，并标记 `.qqbot_group_private_reply`，供插件捕获处理。流式消息和输入状态通知仍只从真实 C2C 入站上下文开启，不因这次更新自动接受群消息锚点。
+
+### 普通 C2C 会话
+
 适配器支持 C2C 消息收发、被动回复、私聊撤回、文件上传、输入状态通知和流式 Markdown 消息：
 
 ```js
@@ -416,8 +447,8 @@ await e.friend.sendFile('/path/to/report.pdf', 'report.pdf')
 
 C2C 主要接口和行为：
 
-- 普通私聊消息：`POST /v2/users/{openid}/messages`。`msg_type` 支持文本 `0`、Markdown `2`、Ark `3`、Embed `4`、媒体 `7`；输入状态通知使用 `msg_type: 6`。
-- 回复使用前置消息的 `msg_id` 与 `msg_seq`；按钮交互、C2C 接收许可通知和好友添加通知可使用官方允许的 `event_id`。`message_reference` 目前不支持，适配器不会把它发给 C2C 接口。
+- 普通私聊消息：`POST /v2/users/{openid}/messages`。当前官方 `msg_type` 包括文本 `0`、Markdown `2`、输入状态通知 `6`、媒体 `7` 和图文卡片 `8`。
+- 回复使用前置消息的 `msg_id` 与 `msg_seq`；按钮交互、C2C 接收许可通知和好友添加通知可使用官方允许的 `event_id`。当前官方结构包含 `message_reference`；适配器图文卡片独立入口支持显式传入该字段，普通私聊文本/Markdown 发送链路目前不附带引用展示字段。
 - 流式回复：`POST /v2/users/{openid}/stream_messages`，适配器按官方 `input_mode: "replace"` 协议更新同一条消息，并在结束时发送 `input_state: 10`。
 - 撤回：`DELETE /v2/users/{openid}/messages/{message_id}`。
 - C2C 文件使用 `/files`、`/upload_prepare` 与 `/upload_part_finish` 上传流程，发送消息时携带 `msg_type: 7` 和 `media.file_info`。
@@ -440,6 +471,18 @@ QQ 官方暂未提供可等价替代的历史消息接口，因此 `getChatHisto
 引用撤回与撤回测试统一由 `apps/recall.js` 处理，使用 `e.group.recallMsg()` / `e.friend.recallMsg()`，不直接访问 QQBot SDK。引用机器人消息发送 `#撤回` 或 `#引用撤回`；无引用发送 `#测试撤回` 会发送测试消息并立即撤回，有引用时撤回被引用消息。旧命令 `#QQBot测试撤回`、`#QQBot撤回测试` 仍可使用，命令不再限制适配器。原生 ICQQ 的引用保留 `seq/rand/time/pktnum`，其他适配器优先使用实际消息 ID。实际撤回仍受平台权限和时间限制约束，不支持撤回的适配器会明确报错。
 
 QQBot 发送成功后会缓存响应中的 `ext_info.ref_idx` 与真实消息 ID 的映射，支持后来引用机器人消息撤回；引用索引缓存未命中时明确报错，不会直接将索引交给撤回 API。开启 ICQQ 转译时，群对象仍保留 QQBot 的撤回、禁言和消息缓存接口。撤回测试仅允许群主、管理员或机器人主人使用，私聊仅允许机器人主人。官方撤回时限为 2 分钟；群聊机器人为管理员时可撤回普通成员消息，普通机器人只可撤回自己的消息；C2C 只支持撤回机器人发送的消息。详见[官方群聊撤回](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages_message_id.delete.html)和[官方单聊撤回](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages_message_id.delete.html)。
+
+2026-11-27 官方新增群撤回状态区分，`e.group.recallMsg()` 及相关兼容入口会保留数字错误码并给出对应中文原因：
+
+| 错误码 | 含义 | 异常 `.qqbot_recall_status` |
+| --- | --- | --- |
+| `40064009` | 消息已被其他成员撤回 | `recalled_by_other` |
+| `40064010` | 消息已由当前机器人撤回，不能重复撤回 | `recalled_by_self` |
+| `40064004` | 超过 2 分钟撤回时限 | `expired` |
+| `40062003` | 无撤回权限 | `forbidden` |
+| `50065001` | 服务端撤回失败，可稍后重试 | `server_error` |
+
+只有官方 HTTP 200 成功响应返回 `true`。两种“已经撤回”状态仍抛出异常，不会伪装成这次成功撤回；原始错误作为 `.cause` 保留。`40061001` / `40061002` 也会保留错误码并说明参数或消息 ID 无效。普通网络错误和未识别的业务错误保持原异常。
 
 ## QQ 与 QQBot 用户映射
 

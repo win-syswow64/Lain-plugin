@@ -19,6 +19,8 @@ import { normalizeImageHostResult } from './ImageHost.js'
 import { convertImageToWebP, withImageScope, createImageScope, clearImageScope, getImageScope } from './ImageConversion.js'
 import GroupMembers from './GroupMembers.js'
 import QQBotProfiles, { profileFields } from './Profiles.js'
+import { GROUP_REPLY_WINDOW_SECONDS, getGroupReplySource, getGroupPrivateReplyTarget, normalizeGroupPrivateReplyError } from './ReplyPolicy.js'
+import { normalizeRecallError } from './Recall.js'
 import { atTarget, isAtAll, normalizeMentions, hasAllMention, normalizeAllMentions } from './Mentions.js'
 import { withGroupAtAllLimit, sendWithAtAllLimit } from './AtAll.js'
 import QQBotCards, { isCardMessage } from './Card.js'
@@ -146,6 +148,7 @@ export default class adapterQQBot {
       getGuildList: () => Bot[this.id].tl,
       // 与 OneBotV11 适配器保持一致：此入口始终是主动私聊发送。
       sendPrivateMsg: async (userId, msg) => await this.sendFriendMsg(userId, msg),
+      replyGroupPrivate: (event, msg) => this.replyGroupPrivate(event, msg),
       sendGroupCard: (groupId, card, source) => this.sendCard('group', groupId, card, source),
       sendPrivateCard: (userId, card, source) => this.sendCard('user', userId, card, source),
       /** 从 QQBot 半天消息缓存中读取消息，兼容 ICQQ 的 getMsg。 */
@@ -346,7 +349,7 @@ export default class adapterQQBot {
 
   /**
    * 官方可能重复投递相同 msg_id；使用 Redis 跨重启去重，并在 Redis 不可用时
-   * 回退到进程内缓存。保留十分钟，覆盖群聊/私聊被动回复的有效窗口。
+   * 回退到进程内缓存。保留 60 分钟，覆盖群聊/私聊被动回复的有效窗口。
    */
   async isDuplicateMessage (data, type) {
     const messageId = data?.id || data?.message_id
@@ -355,7 +358,9 @@ export default class adapterQQBot {
     const now = Date.now()
     this.messageDedup ??= new Map()
     for (const [id, expiresAt] of this.messageDedup) {
-      if (expiresAt <= now) this.messageDedup.delete(id)
+      // 所有条目按接收顺序插入且 TTL 相同，只清理已过期前缀。
+      if (expiresAt > now) break
+      this.messageDedup.delete(id)
     }
 
     const memoryKey = `${type}:${messageId}`
@@ -363,11 +368,11 @@ export default class adapterQQBot {
       lain.debug(this.id, `[QQBot] 忽略重复 ${type} 消息: ${messageId}`)
       return true
     }
-    this.messageDedup.set(memoryKey, now + 10 * 60 * 1000)
+    this.messageDedup.set(memoryKey, now + GROUP_REPLY_WINDOW_SECONDS * 1000)
 
     try {
       const key = `lain:qqbot:dedup:${this.id}:${type}:${messageId}`
-      const result = await redis.set(key, '1', { NX: true, EX: 600 })
+      const result = await redis.set(key, '1', { NX: true, EX: GROUP_REPLY_WINDOW_SECONDS })
       if (result === null) {
         lain.debug(this.id, `[QQBot] 忽略重复 ${type} 消息: ${messageId}`)
         return true
@@ -1121,11 +1126,13 @@ export default class adapterQQBot {
     const messageId = String(message_id ?? '').trim()
     if (!messageId) throw new Error('QQBot 撤回群消息失败：缺少消息 ID')
 
-    const response = await this.sdk.request.delete(
-      `/v2/groups/${encodeURIComponent(groupOpenid)}/messages/${encodeURIComponent(messageId)}`
-    )
-    // 官方接口成功时返回 HTTP 200，且没有响应体。
-    return this.checkRecallResponse(response)
+    try {
+      const response = await this.sdk.request.delete(
+        `/v2/groups/${encodeURIComponent(groupOpenid)}/messages/${encodeURIComponent(messageId)}`
+      )
+      // 官方接口成功时返回 HTTP 200，且没有响应体。
+      return this.checkRecallResponse(response)
+    } catch (error) { throw normalizeRecallError(error) }
   }
 
   /** 撤回私聊消息。 */
@@ -1134,16 +1141,20 @@ export default class adapterQQBot {
     const messageId = String(message_id ?? '').trim()
     if (!messageId) throw new Error('QQBot 撤回私聊消息失败：缺少消息 ID')
 
-    const response = await this.sdk.request.delete(
-      `/v2/users/${encodeURIComponent(userOpenid)}/messages/${encodeURIComponent(messageId)}`
-    )
-    return this.checkRecallResponse(response)
+    try {
+      const response = await this.sdk.request.delete(
+        `/v2/users/${encodeURIComponent(userOpenid)}/messages/${encodeURIComponent(messageId)}`
+      )
+      return this.checkRecallResponse(response)
+    } catch (error) { throw normalizeRecallError(error, false) }
   }
 
   checkRecallResponse (response) {
     const code = response?.data?.err_code ?? response?.data?.code
     if (code !== undefined && Number(code) !== 0) {
-      throw new Error(`QQBot 撤回失败（${code}）：${response.data.message || response.data.msg || '接口拒绝撤回'}`)
+      throw Object.assign(new Error(`QQBot 撤回失败（${code}）：${response.data.message || response.data.msg || '接口拒绝撤回'}`), {
+        code: Number(code), response
+      })
     }
     return response?.status === 200
   }
@@ -1504,6 +1515,15 @@ export default class adapterQQBot {
       e.group = this.pickGroup(e.group_id, { messageId: e.qqbot_message_id || e.message_id || data.id, eventId: e.qqbot_event_id })
       e.message_type = 'group'
       e.sub_type = 'normal'
+      // 不给群事件设置 e.friend，避免普通 e.reply 被误路由至私聊。
+      const privateReplySource = Object.freeze({
+        appid: this.id, eventType: e.qqbot_event_type,
+        messageId: e.qqbot_message_id || e.message_id || data.id,
+        groupOpenid: rawGroupId, memberOpenid: senderMemberOpenid,
+        userOpenid: data.author?.user_openid || '', sentAt: e.time
+      })
+      e.replyPrivate = msg => this.replyGroupPrivate(privateReplySource, msg)
+      e.member.sendMsg = e.replyPrivate
     } else {
       e.friend = this.pickFriend(this.formatQQBotId(senderOpenid), {
         messageId: e.message_id || data.id,
@@ -2493,6 +2513,15 @@ export default class adapterQQBot {
       payload
     )
     return data
+  }
+
+  /** 用真实群消息的 msg_id 私聊该消息的发送者；好友关系与共享次数由平台校验。 */
+  async replyGroupPrivate (event, data) {
+    const source = getGroupReplySource(this.id, event)
+    const userOpenid = getGroupPrivateReplyTarget(this.id, source)
+    try {
+      return await this.sendFriendMsg(userOpenid, data, { messageId: source.messageId })
+    } catch (error) { throw normalizeGroupPrivateReplyError(error) }
   }
 
   /** 发送私聊消息；未传入 source 时按主动消息发送，有上下文时使用被动回复字段。 */
