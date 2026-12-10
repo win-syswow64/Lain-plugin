@@ -1,5 +1,6 @@
 import QQBotIdMap from '../../model/qqbot-id-map.js'
 import { profileFields } from './Profiles.js'
+import { getQQBotAPIErrorCode, normalizeMemberRemovalError } from './APIPolicy.js'
 
 /** 官方群成员管理与 ICQQ 返回结构之间的转换。 */
 export default class GroupMembers {
@@ -206,17 +207,35 @@ export default class GroupMembers {
     if (typeof block !== 'boolean') throw new Error('QQBot 拉黑选项必须是布尔值')
     const groupOpenid = await this.group(groupId)
     const targets = await this.targets(groupOpenid, users)
-    const { data } = await this.adapter.sdk.request.post(`/v2/groups/${encodeURIComponent(groupOpenid)}/batch_remove_members`, {
-      member_openids: targets,
-      add_to_member_blacklist: block
-    })
-    if (data?.remove_members_result !== 'success') throw new Error('QQBot 移除群成员失败：接口未返回 success')
+    let data
+    try {
+      const response = await this.adapter.sdk.request.post(`/v2/groups/${encodeURIComponent(groupOpenid)}/batch_remove_members`, {
+        member_openids: targets
+      })
+      data = response?.data
+      // 保留未经统一 SDK 策略包装的调用中，HTTP 200 携带的业务错误。
+      const code = Number(data?.err_code ?? data?.code ?? 0)
+      if (code !== 0) throw Object.assign(new Error(data.message || data.msg || '移除群成员接口返回异常'), { code, response })
+      if (data?.remove_members_result !== 'success') throw new Error('QQBot 移除群成员失败：接口未返回 success')
+    } catch (error) { throw normalizeMemberRemovalError(error) }
     for (const id of targets) this.forget(groupOpenid, id)
-    if (data.add_to_member_blacklist_fail_openids?.length) {
-      const error = new Error(`QQBot 已移除群成员，但有 ${data.add_to_member_blacklist_fail_openids.length} 名成员加入黑名单失败`)
-      error.qqbot_partial_success = true
-      error.failed_member_openids = data.add_to_member_blacklist_fail_openids
-      throw error
+    if (block) {
+      // 批量移除接口当前只接收 member_openids；黑名单要求目标已不在群中。
+      try { await this.setBlacklist(groupOpenid, targets, true) } catch (cause) {
+        const knownFailures = Array.isArray(cause.failed_member_openids)
+        const code = getQQBotAPIErrorCode(cause)
+        const unknown = !knownFailures && !Number.isFinite(code)
+        const error = new Error(`QQBot 群成员已移除，但加入黑名单${unknown ? '未能确认成功' : '失败'}：${cause.message || cause}`, { cause })
+        Object.assign(error, {
+          qqbot_partial_success: true,
+          qqbot_operation_stage: 'blacklist',
+          qqbot_blacklist_result_unknown: unknown,
+          removed_member_openids: targets,
+          failed_member_openids: knownFailures ? cause.failed_member_openids : targets
+        })
+        if (Number.isFinite(code)) error.code = code
+        throw error
+      }
     }
     return data
   }

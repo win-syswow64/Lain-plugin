@@ -2,13 +2,12 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 
 const messageContext = new AsyncLocalStorage()
 
-/** 官方标注仅白名单/内邀可用的接口（2026-11-17 核对 API v2 文档）。 */
+/** 官方标注仅白名单/内邀可用的接口；批量移除的独立开关规则于 2026-12-10 核对。 */
 export const restrictedAPIs = [
   ['GET', '/v2/groups/{group_openid}/info', '获取群基本信息'],
   ['GET', '/v2/groups/{group_openid}/bot_state', '获取机器人群内状态'],
   ['GET', '/v2/groups/{group_openid}/members', '获取群成员列表'],
   ['GET', '/v2/groups/{group_openid}/members/{member_openid}', '获取群成员信息'],
-  ['POST', '/v2/groups/{group_openid}/batch_remove_members', '移除群成员'],
   ['GET', '/v2/groups/{group_openid}/member_blacklist', '查询群黑名单'],
   ['POST', '/v2/groups/{group_openid}/member_blacklist', '操作群黑名单']
 ].map(([method, path, name]) => ({
@@ -25,6 +24,7 @@ function getAPI (method, path) {
 
 function getAPIName (method, pathname) {
   if (/^\/v2\/users\/[^/]+\/info\/?$/.test(pathname)) return '获取用户基本信息'
+  if (/^\/v2\/groups\/[^/]+\/batch_remove_members\/?$/.test(pathname)) return '移除群成员'
   const material = pathname.match(/^\/v2\/media-images(?:\/(prepare|complete)|\/[^/]+\/delete)?\/?$/)
   if (material) return ({ prepare: '申请图片素材上传', complete: '完成图片素材上传' })[material[1]] ||
     (String(method).toUpperCase() === 'DELETE' ? '删除图片素材' : '查询图片素材')
@@ -37,6 +37,26 @@ function getAPIName (method, pathname) {
 export function getQQBotAPIErrorCode (error) {
   const body = error?.response?.data || error?.qqbot_response?.data || {}
   return Number(body.err_code ?? body.code ?? error?.code ?? String(error?.message || '').match(/code\((\d+)\)/)?.[1])
+}
+
+/** 批量移除的两级权限开关不是接口白名单拒绝，保留错误码及具体开启位置。 */
+export function normalizeMemberRemovalError (error) {
+  if (error?.qqbot_remove_permission) return error
+  const code = getQQBotAPIErrorCode(error)
+  const reason = {
+    40103011: ['bot', '机器人 WEB 管理端已关闭“移除群成员”权限，请在 WEB 管理端开启该开关'],
+    40103012: ['group', '群主已关闭“移除群成员”权限，请联系群主在群机器人设置中开启该开关']
+  }[code]
+  if (!reason) return error
+  return Object.assign(new Error(`QQBot 移除群成员失败（${code}）：${reason[1]}`, { cause: error }), {
+    code,
+    qqbot_api_error: true,
+    qqbot_whitelist_denied: false,
+    qqbot_remove_permission: reason[0],
+    qqbot_api: '/v2/groups/{group_openid}/batch_remove_members',
+    qqbot_api_key: 'POST:/v2/groups/{group_openid}/batch_remove_members',
+    qqbot_api_name: '移除群成员'
+  })
 }
 
 /** 每条消息独立保存回复上下文，避免多个群并发请求时将错误发错群。 */
@@ -75,6 +95,11 @@ function safeMessage (value) {
 /** 只保存错误码、文字和追踪 ID；不记录请求体、凭据或响应中的用户资料。 */
 export function normalizeRestrictedAPIError (sdk, error, { method = 'GET', path = '' } = {}) {
   if (error?.qqbot_api_error) return error
+  const pathname = String(path || '').replace(/^https?:\/\/[^/]+/i, '').split('?')[0]
+  if (String(method).toUpperCase() === 'POST' && /^\/v2\/groups\/[^/]+\/batch_remove_members\/?$/.test(pathname)) {
+    const normalized = normalizeMemberRemovalError(error)
+    if (normalized !== error) return normalized
+  }
   let api = getAPI(method, path)
   const code = getQQBotAPIErrorCode(error)
   if (!api && code !== 11253) return error

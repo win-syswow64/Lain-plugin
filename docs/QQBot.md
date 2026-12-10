@@ -171,7 +171,7 @@ Bot 级 `getUserInfo`、`getFriendInfo`、`getStrangerInfo` 共用用户基本�
 
 ## 白名单接口的异常处理
 
-按当前官方文档的“仅白名单机器人可用”和“内邀接入”标记，适配器统一处理以下 7 个 API：
+按当前官方文档的“仅白名单机器人可用”和“内邀接入”标记，适配器统一处理以下 6 个 API。批量移除成员接口使用下文说明的两级开关权限，另行处理：
 
 | 方法 | 接口 | 功能 |
 | --- | --- | --- |
@@ -179,7 +179,6 @@ Bot 级 `getUserInfo`、`getFriendInfo`、`getStrangerInfo` 共用用户基本�
 | GET | `/v2/groups/{group_openid}/bot_state` | 机器人群内状态 |
 | GET | `/v2/groups/{group_openid}/members` | 成员列表 |
 | GET | `/v2/groups/{group_openid}/members/{member_openid}` | 成员详情 |
-| POST | `/v2/groups/{group_openid}/batch_remove_members` | 批量移除成员 |
 | GET | `/v2/groups/{group_openid}/member_blacklist` | 查询黑名单 |
 | POST | `/v2/groups/{group_openid}/member_blacklist` | 操作黑名单 |
 
@@ -602,8 +601,8 @@ Yz:count:send:image:bot:<机器人ID>:total
 | `group.getMemberList(noCache)` | 成员信息数组 |
 | `bot.getGroupMemberInfo(groupId, userId, noCache)` / `group.getMemberInfo(userId, noCache)` | 获取成员详情；`true` 跳过列表缓存 |
 | `group.pickMember(userId).renew()` / `bot.pickMember(groupId, userId).renew()` | 强制刷新，更新成员对象的 `info/is_admin/is_owner` |
-| `group.kickMember(userId, message, block)` / `member.kick(message, block)` | 移除一名成员，成功返回 true；`block=true` 同时拉黑 |
-| `bot.setGroupKick(groupId, userId, rejectAddRequest, message)` | ICQQ 客户端旧接口，`rejectAddRequest=true` 同时拉黑 |
+| `group.kickMember(userId, message, block)` / `member.kick(message, block)` | 移除一名成员，成功返回 true；`block=true` 时移除成功后再拉黑 |
+| `bot.setGroupKick(groupId, userId, rejectAddRequest, message)` | ICQQ 客户端旧接口，`rejectAddRequest=true` 时移除成功后再拉黑 |
 | `group.removeMembers(users, block)` / `bot.removeGroupMembers(groupId, users, block)` | 批量移除，返回官方响应；一次 1 至 20 人 |
 | `group.getBlacklist()` / `bot.getGroupBlacklist(groupId)` | 自动翻页，返回黑名单成员 Map |
 | `group.setMemberBlacklist(users, enabled)` / `bot.setGroupMemberBlacklist(groupId, users, enabled)` | `true` 加入、`false` 移出，一次 1 至 20 人 |
@@ -626,9 +625,19 @@ await e.group.kickMember(targetId, undefined, true)
 await e.group.removeFromBlacklist([targetId])
 ```
 
-黑名单新增要求目标已不在群内；对在群成员应使用踢人时的 `block=true`。`message` 参数为 ICQQ 签名兼容参数，官方移除接口没有理由字段，因此不会上传该参数。旧插件的 `group.kickMember(userId, rejectAddRequest)` 布尔第二参数也支持。
+依据 **2026-12-10** 核对的[批量移除成员文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_batch_remove_members.post.html)，请求为 `POST /v2/groups/{group_openid}/batch_remove_members`，请求体**只传 `member_openids`**，一次 1 至 20 人，官方频率为 **30 QPM**；成功响应必须包含 `remove_members_result: 'success'`。适配器会先解析当前群内的 QQ/OpenID 绑定并去重，不自动拆分超过 20 人的输入。调用方需要控制多次批量操作的频率。
 
-如果移除成功但拉黑失败，会抛出带 `qqbot_partial_success: true` 的错误；黑名单部分成员失败同样会报错，并提供 `failed_member_openids`，不会把部分失败报告为全部成功。以上成员管理 API 目前属于内邀能力，返回 `11253` 时按前述规则提示具体接口权限；不会把失败伪装成空列表。
+黑名单新增要求目标已不在群内；对在群成员可使用踢人时的 `block=true`。适配器先完成移除，确认成功后再调用独立的[群黑名单接口](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_member_blacklist.post.html)，发送 `{ op: 'add', member_openids: [...] }`，不向移除接口传入文档中未列出的 `add_to_member_blacklist`。移除失败时不会执行后续拉黑。`message` 参数为 ICQQ 签名兼容参数，官方移除接口没有理由字段，因此不会上传该参数。旧插件的 `group.kickMember(userId, rejectAddRequest)` 布尔第二参数也支持。
+
+| 错误码 | 提示与处理 |
+| --- | --- |
+| `40103011` | 机器人 WEB 管理端关闭了“移除群成员”权限，需要在 WEB 管理端开启；异常 `.qqbot_remove_permission` 为 `bot` |
+| `40103012` | 群主关闭了操作权限，需要群主在群机器人设置中开启“移除群成员”；异常 `.qqbot_remove_permission` 为 `group` |
+| `11253` | 保留统一的“当前机器人暂无移除群成员接口权限”提示，与上述两个开关错误区分 |
+
+两种开关错误保留数字 `.code` 与原始 `.cause`，不会被标记成白名单拒绝。权限由移除接口判定，不额外强制调用受限的群状态或成员详情接口作为前置条件。网络错误、其他业务错误及缺少成功字段的响应仍按失败处理；移除失败不清空已知成员缓存。
+
+如果移除成功但后续拉黑失败，会抛出带 `qqbot_partial_success: true` 和 `qqbot_operation_stage: 'blacklist'` 的错误；`removed_member_openids` 列出已移除成员，`failed_member_openids` 列出拉黑失败或未能确认成功的成员。网络异常等无法确认结果时，还会标记 `qqbot_blacklist_result_unknown: true`；原始异常作为 `.cause` 保留。移除成功的成员缓存会立即失效，即使后续拉黑失败也不会回滚或重复移除。单独操作黑名单部分成员失败时同样提供 `failed_member_openids`。成员列表、详情与黑名单仍以各自内邀权限为准，任何接口返回 `11253` 时都按前述规则提示具体接口权限，不会把失败伪装成空列表。
 
 ## ws-plugin 群成员列表
 
