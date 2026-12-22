@@ -147,7 +147,7 @@ export function normalizeRestrictedAPIError (sdk, error, { method = 'GET', path 
  * 可选请求显式传 { qqbotOptional: true }，失败返回 data:null 与错误信息。
  * 默认视为功能必需接口，拒绝 Promise，让插件将错误回复给用户。
  */
-export function installQQBotAPIPolicy (sdk) {
+export function installQQBotAPIPolicy (sdk, refreshToken, wait = ms => new Promise(resolve => setTimeout(resolve, ms))) {
   const request = sdk?.request
   if (!request || request._lainAPIPolicy) return
   Object.defineProperty(request, '_lainAPIPolicy', { value: true })
@@ -176,15 +176,33 @@ export function installQQBotAPIPolicy (sdk) {
       const verb = method === 'request' ? config?.method || 'GET' : method
       const restricted = getAPI(verb, path)
       try {
-        const response = await original(...args)
-        // 有的网关用 HTTP 200 携带业务错误；不能把它当作成功或空数据。
-        const code = Number(response?.data?.err_code ?? response?.data?.code ?? 0)
-        if (code !== 0) {
-          throw Object.assign(new Error(response.data.message || response.data.msg || '接口返回异常响应'), { response })
+        const body = method === 'request' ? config?.data : args[1]
+        const safe = ['GET', 'HEAD', 'OPTIONS'].includes(verb.toUpperCase())
+        // Only replay writes with the platform's passive message deduplication key.
+        const replayable = safe || (/\/(?:stream_)?messages$/.test(path) && body?.msg_id && body.msg_seq != null)
+        let refreshed = false
+        for (let attempt = 0; ; attempt++) {
+          try {
+            const response = await original(...args)
+            const code = Number(response?.data?.err_code ?? response?.data?.code ?? 0)
+            if (code !== 0) throw Object.assign(new Error(response.data.message || response.data.msg || '接口返回异常响应'), { response })
+            return response
+          } catch (error) {
+            const data = error?.response?.data ?? error?.qqbot_response?.data
+            const code = Number(data?.err_code ?? data?.code ?? error?.code)
+            if (attempt >= 3) throw error
+            if (code === 40011027 && refreshToken && !refreshed) {
+              refreshed = true
+              await refreshToken()
+            } else if (replayable && code >= 50000000 && code <= 59999999) {
+              await wait(1000 * 2 ** attempt + Math.floor(Math.random() * 250))
+            } else throw error
+          }
         }
-        return response
       } catch (error) {
         const wrapped = normalizeRestrictedAPIError(sdk, error, { method: verb, path })
+        // Stop outer message-format fallbacks from replaying a rejected API request.
+        if (wrapped && typeof wrapped === 'object') wrapped.qqbot_api_final = true
         if (config?.qqbotOptional === true && (restricted || wrapped?.qqbot_whitelist_denied)) {
           return { data: null, qqbot_api_error: wrapped }
         }

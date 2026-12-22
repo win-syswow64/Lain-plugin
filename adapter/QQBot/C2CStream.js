@@ -1,12 +1,14 @@
+import { suggestions } from './Suggestions.js'
+
 /** QQBot 官方 C2C stream_messages 会话。每次 update 传入完整内容快照。 */
 export default class C2CStream {
   constructor ({ send, msgId, eventId, throttleMs = 500, logger = null, onClose = null }) {
     if (typeof send !== 'function') throw new TypeError('C2C stream 缺少发送函数')
-    if (!msgId) throw new Error('C2C stream 需要入站消息 ID')
+    if (!msgId && !eventId) throw new Error('C2C stream 需要入站消息 ID')
 
     this.send = send
-    this.msgId = String(msgId)
-    this.eventId = String(eventId || msgId)
+    this.msgId = String(msgId || '')
+    this.eventId = String(eventId || '')
     this.msgSeq = Math.floor(Math.random() * 0x10000)
     this.throttleMs = Math.max(300, Number(throttleMs) || 500)
     this.logger = logger
@@ -38,8 +40,9 @@ export default class C2CStream {
   }
 
   /** 发送最后一帧并结束 C2C 流。可传入最终完整快照。 */
-  async complete (fullText) {
+  async complete (fullText, options = {}) {
     if (this.completed) return undefined
+    const prompts = suggestions(Array.isArray(options) ? options : options.suggest_prompt)
     if (fullText !== undefined) this.pendingText = String(fullText ?? '')
     this.completed = true
     clearTimeout(this.timer)
@@ -47,7 +50,10 @@ export default class C2CStream {
 
     try {
       if (this.flushPromise) await this.flushPromise
-      return await this.flush(10)
+      if (!prompts) return await this.flush(10)
+      if (!this.streamMsgId || this.pendingText !== this.lastSentText) await this.flush(1)
+      if (!this.streamMsgId) throw new Error('QQBot 流式自动建议缺少 stream_msg_id')
+      return await this.flush(20, prompts)
     } finally { this.cleanup() }
   }
 
@@ -66,23 +72,23 @@ export default class C2CStream {
     close?.()
   }
 
-  async flush (inputState) {
+  async flush (inputState, prompts) {
     if (this.flushPromise) return this.flushPromise
-    if (inputState !== 10 && this.pendingText === this.lastSentText) return undefined
+    if (inputState === 1 && this.index && this.pendingText === this.lastSentText) return undefined
 
     const payload = {
-      input_mode: 'replace',
+      input_mode: prompts ? 'append' : 'replace',
       input_state: inputState,
       content_type: 'markdown',
-      content_raw: this.pendingText,
-      event_id: this.eventId,
-      msg_id: this.msgId,
-      msg_seq: this.msgSeq,
+      content_raw: prompts ? '' : this.pendingText,
+      ...(this.msgId ? { msg_id: this.msgId } : { event_id: this.eventId }),
+      ...(prompts && { suggest_prompt: prompts }),
+      msg_seq: this.msgSeq + this.index,
       index: this.index
     }
     if (this.streamMsgId) payload.stream_msg_id = this.streamMsgId
 
-    const request = this.sendWithRetry(payload).then(response => {
+    const request = Promise.resolve().then(() => this.send(payload)).then(response => {
       const data = response?.data || response
       if (!this.streamMsgId && data?.id) this.streamMsgId = String(data.id)
       this.index++
@@ -113,23 +119,5 @@ export default class C2CStream {
 
   logError (error) {
     this.logger?.debug?.(`[QQBot C2C stream] ${error?.message || error}`)
-  }
-
-  async sendWithRetry (payload) {
-    for (let attempt = 0; attempt <= 3; attempt++) {
-      try {
-        return await this.send(payload)
-      } catch (error) {
-        const message = String(error?.message || error)
-        const status = Number(error?.response?.status)
-        const code = Number(error?.response?.data?.code || error?.code || error?.err_code)
-        const rateLimited = status === 429 || code === 50002 || /rate limit|code\(50002\)/i.test(message)
-        if (!rateLimited || attempt === 3) throw error
-        await new Promise(resolve => setTimeout(resolve, 1000 * 2 ** attempt))
-        // A throttled index may already have reached the platform; advance it
-        // before retrying, matching the official SDK's stream sequencer.
-        payload.index = ++this.index
-      }
-    }
   }
 }

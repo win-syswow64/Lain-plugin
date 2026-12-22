@@ -1,3 +1,5 @@
+import { installClient } from '../../lib/icqq/client.js'
+import { emitEvent } from '../../lib/icqq/events.js'
 import { randomUUID } from 'crypto'
 import { WebSocketServer } from 'ws'
 import { fileTypeFromBuffer } from 'file-type'
@@ -70,11 +72,11 @@ class AdapterComWeChat {
       /** 私聊消息事件 */
       case 'private':
         /** 转置消息后给喵崽 */
-        return await Bot.emit('message', await this.ICQQMessage(this.id, data))
+        return await emitEvent('message', await this.ICQQMessage(this.id, data))
       /** 群聊消息事件 */
       case 'group':
         /** 转置消息后给喵崽 */
-        return await Bot.emit('message', await this.ICQQMessage(this.id, data))
+        return await emitEvent('message', await this.ICQQMessage(this.id, data))
       /** 未知事件 */
       default:
         lain.error('Lain-plugin', `<Bot:${this.OneBot}><host:${this.host}> 未知事件：${JSON.stringify(data)}`)
@@ -111,11 +113,11 @@ class AdapterComWeChat {
       /** 私聊拍一拍 */
       case 'wx.get_private_poke':
         /** 转置消息后给喵崽 */
-        return await Bot.emit('notice', await this.ICQQMessage(this.id, data))
+        return await emitEvent('notice', await this.ICQQMessage(this.id, data))
       /** 群聊拍一拍 */
       case 'wx.get_group_poke':
         /** 转置消息后给喵崽 */
-        return await Bot.emit('notice', await this.ICQQMessage(this.id, data))
+        return await emitEvent('notice', await this.ICQQMessage(this.id, data))
       /** 未知事件 */
       default:
         lain.mark('Lain-plugin', `<Bot:${this.OneBot}><host:${this.host}> 未知事件：${JSON.stringify(data)}`)
@@ -145,7 +147,7 @@ class AdapterComWeChat {
       sendApi: async (action, params) => await this.sendApi(action, params),
       pickMember: (group_id, user_id) => this.pickMember(group_id, user_id),
       pickUser: (user_id) => this.pickFriend(this.id, user_id),
-      pickFriend: (user_id) => this.pickFriend(user_id),
+      pickFriend: (user_id) => this.pickFriend(this.id, user_id),
       pickGroup: (group_id) => this.pickGroup(this.id, group_id),
       setEssenceMessage: async (msg_id) => await this.setEssenceMessage(msg_id),
       sendPrivateMsg: async (user_id, msg) => await this.sendFriendMsg(user_id, msg),
@@ -162,6 +164,7 @@ class AdapterComWeChat {
       readMsg: async () => common.recvMsg(this.id, 'ComWeChat', true),
       MsgTotal: async (type) => common.MsgTotal(this.id, 'ComWeChat', type, true)
     }
+    installClient(Bot[this.id])
     /** 重启 */
     await common.init('Lain:restart:ComWeChat')
     await this.loadRes()
@@ -295,16 +298,17 @@ class AdapterComWeChat {
         recallMsg: () => '暂未支持',
         makeForwardMsg: async (forwardMsg) => await this.makeForwardMsg(id, forwardMsg),
         getChatHistory: () => '暂未支持',
-        sendMsg: async (msg) => await this.sendFriendMsg(msg)
+        sendMsg: async (msg) => await this.sendFriendMsg(user_id, msg)
       }
       lain.info(this.id, `<好友:${user_id}> -> ${log_message}`)
     } else {
       data.group = {
         getChatHistory: (seq, num) => '暂未支持',
         recallMsg: () => '暂未支持',
-        sendMsg: async (msg) => await this.sendGroupMsg(msg),
+        sendMsg: async (msg) => await this.sendGroupMsg(group_id, msg),
         makeForwardMsg: async (forwardMsg) => await this.makeForwardMsg(id, forwardMsg),
-        pickMember: async (id) => await this.pickMember(group_id, id)
+        getMemberMap: () => this.getMemberMap(group_id),
+        pickMember: id => this.pickMember(group_id, id)
       }
       lain.info(this.id, `<群:${group_id}><用户:${user_id}> -> ${log_message}`)
     }
@@ -403,7 +407,7 @@ class AdapterComWeChat {
     return { message, ToString, raw_message, log_message }
   }
 
-  async pickMember(group_id, user_id) {
+  pickMember(group_id, user_id) {
     let info = {
       group_id,
       user_id
@@ -529,6 +533,7 @@ class AdapterComWeChat {
   /** 群对象 */
   pickGroup(id, group_id) {
     return {
+      getMemberMap: () => this.getMemberMap(group_id),
       is_admin: false,
       is_owner: false,
       /** 发送消息 */
@@ -565,7 +570,8 @@ class AdapterComWeChat {
 
   /** 群成员列表 */
   async getMemberMap(group_id) {
-    return await this.sendApi('get_group_list', { group_id })
+    const list = await this.sendApi('get_group_member_list', { group_id })
+    return new Map(list.map(m => [m.user_id, m]))
   }
 
   async getGroupMemberInfo(group_id, user_id) {

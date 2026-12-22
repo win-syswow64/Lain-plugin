@@ -2,7 +2,45 @@
 
 本文按 QQ 机器人官方“启动接入”文档同步，并补充 Lain-plugin 当前支持的群聊、C2C 私聊和配置方式。
 
-> 本文于 **2026-12-03** 对照官方[变更记录](https://bot.q.qq.com/wiki/develop/api-v2/changelog.html)核对，已适配 **2026-11-17** 的群消息私聊回复与回复限制调整，以及 **2026-11-27** 的群撤回错误码更新。此前的用户资料、昵称、头像、群内昵称及群统一标识更新继续支持。接入流程见官方[启动接入](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/getting-started.html)。
+> 本文于 **2026-12-22** 对照官方[变更记录](https://bot.q.qq.com/wiki/develop/api-v2/changelog.html)核对，已适配 **2026-11-17** 的群消息私聊回复与回复限制调整，以及 **2026-11-27** 的群撤回错误码更新。此前的用户资料、昵称、头像、群内昵称及群统一标识更新继续支持。接入流程见官方[启动接入](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/getting-started.html)。
+
+## 2026 年 12 月更新
+
+按 12 月 11 日、18 日的官方变更适配。[单聊自动建议](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages.post.html)支持文本和 Markdown，每条消息 1 至 3 项，每项最多 20 个字符。点击建议会向机器人发送文本。原有按钮、键盘和按钮扩展加载方式保持不变。
+
+```js
+// 单聊场景，以下三种用法按需选择
+await e.replyWithSuggestions('请选择', ['查看详情', '返回'])
+await e.friend.sendMsg('请选择', { suggest_prompt: [{ text: '继续' }] })
+const stream = await e.friend.openStream()
+await stream.update('查询中')
+await stream.complete('查询中…结果如下', ['下一页', '结束'])
+```
+
+[流式单聊](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_stream_messages.post.html)只在末帧发送建议。需要自行生成建议时，先用 update 发送正文，生成建议后再调用 complete。已结束的流不能追加建议。
+
+```js
+// 群场景，首屏可能包含 type 为 instruction 的入群须知
+const page = await e.group.getAnnouncements({ limit: 10 })
+if (page.next_cursor) {
+  const next = await e.bot.getGroupAnnouncements(e.group_id, { cursor: page.next_cursor, limit: 10 })
+}
+const { owner_openid, owner_union_openid } = await e.group.renew()
+const { admin_permissions } = await e.group.getBotState()
+```
+
+[群公告](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_announces.get.html)每页最多 50 项。保留原始群主标识及 [群权限](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_bot_state.get.html)的授权状态。群公告查询不依赖已下线的频道公告写接口。
+
+| 官方事件 | 云崽事件 |
+| --- | --- |
+| GROUP_BOT_PROACTIVE_MSG_CHANGE | notice.group.proactive_msg_change |
+| GROUP_BOT_RECV_SCOPE_CHANGE | notice.group.recv_scope_change |
+| GROUP_MEMBER_ROLE_CHANGE | notice.group.admin |
+| GROUP_BOT_PERMISSION_CHANGE | notice.group.permission_change |
+
+变更会清除对应的群状态缓存。原始字段保留在事件中。群接收范围通知和机器人进群通知可用 e.reply 复用官方事件 ID。已下线的 GROUP_MSG_RECEIVE、GROUP_MSG_REJECT 仅保留旧 SDK 兼容监听。
+
+按[调用指南](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/api-call-guide.html)，40011027 触发一次凭证刷新。50000000 至 59999999 仅对查询和具有 msg_id、msg_seq 的消息按指数退避加随机延时重试，合计最多重试 3 次。原请求保持去重键，普通限流、权限拒绝和结果未知的超时不自动重发。
 
 ## 官方接入准备
 
@@ -102,7 +140,7 @@ markdown:
 smallbtn: false
 ```
 
-模板参数按正文各行顺序填写，最后一个参数接收剩余正文，空参数使用空格填充。选择 raw 或 template 后，首选格式失败会重试一次，然后尝试已配置的另一种 Markdown 格式，最后降级普通文本/媒体；legacy 只重试普通格式。已发送成功的片段不会重复发送，超时等无法确定服务端是否已接收的错误不自动重发。只对成功发送的官方消息计数。模板和原生按钮仍需要账号对应权限。
+模板参数按正文各行顺序填写，最后一个参数接收剩余正文，空参数使用空格填充。本地格式转换失败可尝试其他格式，官方 API 已明确拒绝时不再切换格式重发。已发送成功的片段不会重复发送，超时等无法确定服务端是否已接收的错误不自动重发。只对成功发送的官方消息计数。模板和原生按钮仍需要账号对应权限。
 
 ```js
 await e.markdown('# 查询结果\n已完成。')
@@ -167,7 +205,7 @@ Bot 级 `getUserInfo`、`getFriendInfo`、`getStrangerInfo` 共用用户基本�
 
 群成员 OpenID 和 C2C 用户 OpenID 分开使用。数字 QQ 查询用户资料要求有 C2C 绑定，不能用群成员 OpenID 代替。`union_openid` / `union_group_openid` 仅作为关联资料保留，不作为 QQ 号、群号或发送目标，也不会据此自动开启身份转换或绑定其他应用的群。
 
-用户资料查询结果默认缓存 **30 秒**，群资料缓存 **60 秒**，同一对象的并发查询合并为一次请求。官方频率为用户接口 **10 QPS**、群资料接口 **30 QPM**；大量跨对象查询仍须由调用方控制频率，强制刷新不受本地缓存保护。接收资料不延长查询缓存有效期。`40184001` 会报“用户与机器人无好友关系”；`11253` 沿用下文的权限提示；网络错误、限流及不完整响应正常抛出，不返回旧资料伪装查询成功。
+用户资料查询结果默认缓存 **30 秒**，群资料缓存 **60 秒**，同一对象的并发查询合并为一次请求。官方频率为用户接口 **10 QPS**、群资料接口 **30 QPS**；大量跨对象查询仍须由调用方控制频率，强制刷新不受本地缓存保护。接收资料不延长查询缓存有效期。`40184001` 会报“用户与机器人无好友关系”；`11253` 沿用下文的权限提示；网络错误、限流及不完整响应正常抛出，不返回旧资料伪装查询成功。
 
 ## 白名单接口的异常处理
 
@@ -197,7 +235,7 @@ if (state) console.log(state.recv_msg_setting)
 
 // 功能必需的查询：插件应把返回的错误文字通过当前消息上下文回复。
 try {
-  const isAdmin = await e.group.is_admin()
+  const isAdmin = await e.group.isAdmin()
   await e.reply(isAdmin ? '机器人是群管理员' : '机器人不是群管理员')
 } catch (error) {
   if (!error.qqbot_user_notified) await e.reply(error.message)
@@ -359,7 +397,7 @@ await e.reply([segment.at('all'), ' 请查看群通知'])
 
 QQBot 将 `GROUP_AT_MESSAGE_CREATE`（群 @ 机器人）和 `GROUP_MESSAGE_CREATE`（群全量消息）作为不同 Gateway 事件处理。适配器把原始事件名保存在 `e.qqbot_event_type`，并提供 `e.qqbot_is_group_at`、`e.qqbot_is_group_all` 两个布尔值。`e.atme` 表示这条消息调用了机器人。
 
-收到群消息时，适配器调用官方 `GET /v2/groups/{group_openid}/bot_state`，并在事件上设置 `e.qqbot_group_state`、`e.qqbot_recv_msg_setting`（`all`、`only_mention` 或 `mention_and_context`）和 `e.qqbot_allow_proactive_msg`。状态短暂缓存 15 秒，避免超过官方 30 QPM 限制。该查询在接收消息时是可选操作：接口未开放、网络错误或返回字段不完整时只在日志中留样，继续分发消息；接收类型按 Gateway 事件回退判断，不伪造主动推送权限或管理员身份。该接口仅对获白名单权限的机器人开放。
+收到群消息时，适配器调用官方 `GET /v2/groups/{group_openid}/bot_state`，并在事件上设置 `e.qqbot_group_state`、`e.qqbot_recv_msg_setting`（`all`、`only_mention` 或 `mention_and_context`）和 `e.qqbot_allow_proactive_msg`。状态短暂缓存 15 秒，减少重复请求，官方限制为 30 QPS。该查询在接收消息时是可选操作：接口未开放、网络错误或返回字段不完整时只在日志中留样，继续分发消息；接收类型按 Gateway 事件回退判断，不伪造主动推送权限或管理员身份。该接口仅对获白名单权限的机器人开放。
 
 按钮由定义字段决定动作：`data` / `input` 是普通可输入按钮，默认不立即发送；`callback` 是回调按钮，点击后用户不发送聊天消息。私聊和群聊均保留作者指定的动作，不因 `recv_msg_setting` 自动转换。原生官方按钮保留 `action.type`，mqqapi 内联命令保留输入动作。回调事件在兼容层中标记 `atme=true`，但消息数组不会传入一个指向机器人自己的 `at` 段。回调回复使用 Gateway 最外层事件 ID，属于被动回复；互动事件体的 `d.id` 只用于 PUT 确认。主动调用 `Bot[appid].pickGroup(groupOpenID).sendMsg(...)` 时先检查 `allow_proactive_msg`，未开启或无法查询时抛出明确错误；被动回复仍使用消息或事件 ID。
 
@@ -433,7 +471,7 @@ await e.friend.sendMsg('收到，正在查询。')
 await e.friend.sendInputNotify({ inputSecond: 30 })
 
 // 流式内容通过完整快照替换；update 会按间隔合并请求。
-const stream = e.friend.openStream()
+const stream = await e.friend.openStream()
 await stream.update('# 查询中\n正在读取数据…')
 await stream.update('# 查询中\n找到 3 条结果…')
 await stream.complete('# 查询完成\n共找到 3 条结果。')
@@ -448,7 +486,7 @@ C2C 主要接口和行为：
 
 - 普通私聊消息：`POST /v2/users/{openid}/messages`。当前官方 `msg_type` 包括文本 `0`、Markdown `2`、输入状态通知 `6`、媒体 `7` 和图文卡片 `8`。
 - 回复使用前置消息的 `msg_id` 与 `msg_seq`；按钮交互、C2C 接收许可通知和好友添加通知可使用官方允许的 `event_id`。当前官方结构包含 `message_reference`；适配器图文卡片独立入口支持显式传入该字段，普通私聊文本/Markdown 发送链路目前不附带引用展示字段。
-- 流式回复：`POST /v2/users/{openid}/stream_messages`，适配器按官方 `input_mode: "replace"` 协议更新同一条消息，并在结束时发送 `input_state: 10`。
+- 流式回复：`POST /v2/users/{openid}/stream_messages`，适配器按官方 `input_mode: "replace"` 协议更新同一条消息，无建议时以 `input_state: 10` 结束，带建议时以 `input_state: 20` 结束。
 - 撤回：`DELETE /v2/users/{openid}/messages/{message_id}`。
 - C2C 文件使用 `/files`、`/upload_prepare` 与 `/upload_part_finish` 上传流程，发送消息时携带 `msg_type: 7` 和 `media.file_info`。
 - 私聊入站消息的 `e.reply()`、`e.friend.sendMsg()` 使用消息 ID 被动回复；按钮交互和好友通知可使用 `event_id` 回复。主动调用 `Bot[appid].sendPrivateMsg()` 或无入站上下文的 `pickFriend().sendMsg()` 不带被动回复 ID。
@@ -507,8 +545,8 @@ const bot = Bot['机器人 AppID']
 const group = bot.pickGroup('群 OpenID')
 
 // 群权限方法查询的是机器人自身在群内的角色；群主同时属于管理员
-const isAdmin = await group.is_admin()
-const isOwner = await group.is_owner()
+const isAdmin = await group.isAdmin()
+const isOwner = await group.isOwner()
 
 // 禁言 10 分钟；传 0 解除禁言
 try {
@@ -570,7 +608,7 @@ await bot.deleteJoinApprovalStrategy(strategy.strategy_id)
 
 官方文档显示，群成员列表与成员详情接口目前处于“内邀接入中”，不能作为禁言的前置校验；适配器只使用 `/bot_state` 检查机器人自身的群角色，然后直接调用设置成员禁言接口，由 QQ 官方完成目标成员权限校验。`/bot_state` 仍属于白名单能力，未获权限时会报告接口错误；可查看[启动接入](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/getting-started.html)、[机器人群内状态](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_bot_state.get.html)、[群成员详情](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_members_member_openid.get.html)、[设置成员禁言](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_restrict_chat_setting.post.html)及[群消息发送](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html)。
 
-QQBot 的 `pickGroup()` 在原生事件和 ICQQ 兼容事件中都提供异步 `is_admin()`、`is_owner()` 方法，依据 `/bot_state.member_role` 判断机器人权限；接口未授权或查询失败时方法会抛出错误，调用方应使用 `try/catch` 处理。
+QQBot 群对象按 icqq 约定提供布尔属性 `group.is_admin` 和 `group.is_owner`。群主同时视为管理员。状态未知或缓存过期时两者均为 false，`group.info.bot_role` 为 undefined。旧版的异步调用 `is_admin()` 和 `is_owner()` 请改用 `await group.isAdmin()` 和 `await group.isOwner()`，查询失败会抛出错误。可使用 `await group.getBotState({ fresh: true })` 强制刷新。发送者权限读取 `e.member.is_admin` 和 `e.member.is_owner`。
 
 ## DAU 与 yenai-plugin 统计
 
@@ -766,7 +804,7 @@ await e.markdown('![面板 #960px #2160px](https://example.com/panel.jpg)')
 | `40035001` | 上传阶段重新编码 WebP 并重新申请任务一次；文件名、MIME 和校验值均重新生成。发送阶段有当前原图数据时也可重建素材一次 |
 | `40035002` | 上传阶段回退到 WebP 富媒体流程，按实际大小选择二进制或分片；不反复提交超限素材 |
 | `40035003` | 放弃失效任务，重新执行 prepare、PUT、complete 一次；预签名地址返回 403 或 ETag 不一致时也重新申请一次 |
-| `40035006` | 短暂等待后对当前操作重试一次，仍失败则返回错误或进入上传降级流程 |
+| `40035006` | 返回素材服务错误，不重复提交原请求 |
 | `40035007` | 查询有效素材列表校准计数，释放一张最早的有效自有素材后重试一次 |
 | `40035008` / `40035009` | 删除操作视为素材已不存在，移除本地索引。发送时清除失效引用，有本次消息的 WebP 数据则重新上传并替换链接一次 |
 | `40035010` | 清除无效引用；仅在本次消息持有当前机器人对应的图片数据时尝试重新上传，否则明确提示重新发送原图 |

@@ -6,7 +6,7 @@ export function profileFields (value = {}, group = false) {
   value ||= {}
   const result = {}
   const names = group
-    ? ['group_name', 'group_finger_memo', 'group_class_text', 'union_group_openid']
+    ? ['group_name', 'group_finger_memo', 'group_class_text', 'union_group_openid', 'owner_openid', 'owner_union_openid']
     : ['username', 'avatar', 'union_openid']
   for (const key of names) {
     if (typeof value[key] === 'string' && value[key]) result[key] = value[key]
@@ -77,6 +77,15 @@ export default class QQBotProfiles {
     const value = this.peekGroup(openid)
     const binding = QQBotIdMap.data.groups[this.adapter.id]?.[QQBotIdMap.normalizeOpenid(openid, this.adapter.id)]
     const qq = QQBotIdMap.isGroupEnabled(this.adapter.id, openid) && QQBotIdMap.normalizeQQ(binding?.group_qq)
+    const cache = this.adapter.groupBotStateCache
+    const role = () => {
+      const entry = cache?.get(openid)
+      return entry?.expires > Date.now() ? entry.value?.member_role : undefined
+    }
+    const owner = QQBotIdMap.data.users[this.adapter.id]?.[QQBotIdMap.normalizeOpenid(value.owner_openid, this.adapter.id)]
+    const ownerQQ = qq && owner?.groups?.[QQBotIdMap.normalizeOpenid(openid, this.adapter.id)] && QQBotIdMap.normalizeQQ(owner.qq)
+    const self = qq && QQBotIdMap.getBoundBotQQ(this.adapter.id)
+    const ownerId = ownerQQ || (value.owner_openid ? this.adapter.formatQQBotId(value.owner_openid) : 0)
     return {
       ...value,
       group_id: qq || this.adapter.formatQQBotId(openid),
@@ -85,7 +94,13 @@ export default class QQBotProfiles {
       group_memo: value.group_finger_memo || '',
       member_count: value.group_member_num ?? 0,
       union_group_openid: value.union_group_openid || '',
-      max_member_count: 0, owner_id: 0, admin_flag: false,
+      max_member_count: 0,
+      get owner_id () {
+        if (role() === 'owner') return self || ownerId
+        return self && ownerId === self ? 0 : ownerId
+      },
+      get bot_role () { return role() },
+      get admin_flag () { return ['admin', 'owner'].includes(role()) },
       last_join_time: 0, last_sent_time: 0, shutup_time_whole: 0, shutup_time_me: 0,
       update_time: Math.floor(Date.now() / 1000)
     }
@@ -120,7 +135,11 @@ export default class QQBotProfiles {
     const gl = globalThis.Bot?.[this.adapter.id]?.gl
     const groupId = this.adapter.formatQQBotId(key)
     const normalized = this.groupInfo(key)
-    gl?.set(groupId, { ...gl.get(groupId), ...normalized, group_id: groupId })
+    gl?.set(groupId, { ...gl.get(groupId), ...normalized, group_id: groupId,
+      get owner_id () { return normalized.owner_id },
+      get bot_role () { return normalized.bot_role },
+      get admin_flag () { return normalized.admin_flag }
+    })
     if (typeof normalized.group_id === 'number') {
       const binding = QQBotIdMap.data.groups[this.adapter.id]?.[QQBotIdMap.normalizeOpenid(key, this.adapter.id)]
       const selfId = QQBotIdMap.getBoundBotQQ(this.adapter.id) || binding?.qq_self_id
@@ -130,7 +149,7 @@ export default class QQBotProfiles {
     return normalized
   }
 
-  /** 同一对象合并并发请求；群信息 30 QPM，查询结果默认缓存一分钟。 */
+  /** 同一对象合并并发请求；群信息 30 QPS，查询结果默认缓存一分钟。 */
   async query (kind, id, noCache = false) {
     const group = kind === 'group'
     const openid = await this.adapter.resolveOpenid(id, group ? 'group' : 'private')

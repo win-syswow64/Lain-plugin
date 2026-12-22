@@ -775,7 +775,6 @@ let api = {
 
     return {
       ...res,
-      time: res.message_id,
       seq: res.message_id,
       rand: 1
     }

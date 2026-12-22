@@ -21,7 +21,6 @@ const reasons = {
   40035009: '图片素材已过期或已被删除',
   40035010: '图片引用无效或不属于当前机器人'
 }
-const sleep = () => new Promise(resolve => setTimeout(resolve, 300))
 
 function materialError (error, detail) {
   const code = getQQBotAPIErrorCode(error)
@@ -124,11 +123,7 @@ export default class ImageMaterials {
   }
 
   async request (callback) {
-    try { return await callback() } catch (error) {
-      if (getQQBotAPIErrorCode(error) !== 40035006) throw error
-      await sleep()
-      return await callback()
-    }
+    return callback()
   }
 
   async images () {
@@ -294,11 +289,9 @@ export default class ImageMaterials {
     let current = this.rewrite(message)
     if (!this.references(current).length) return { response: await callback(current), message: current }
     let repaired = false
-    let retried = false
     while (true) {
       try { return { response: await callback(current), message: current } } catch (error) {
         const code = getQQBotAPIErrorCode(error)
-        if (code === 40035006 && !retried) { retried = true; await sleep(); continue }
         if ([40035001, 40035008, 40035009, 40035010].includes(code) && !repaired) {
           repaired = true
           try { current = await this.repair(current, error); continue } catch (repairError) {

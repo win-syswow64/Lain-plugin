@@ -2,6 +2,8 @@
 
 Lain-plugin 是为 [Miao-Yunzai](https://github.com/yoimiya-kokomi/Miao-Yunzai) 提供多平台接入的适配器插件。本仓库在原项目基础上维护了 QQBot API v2、群聊与 C2C 私聊、ICQQ 身份转译和按钮扩展等功能。
 
+插件开发者可查阅 [icqq 接口映射与验证](./docs/icqq.md)，了解账号路由、事件和协议限制。
+
 ## 安装
 
 在 `Miao-Yunzai` 根目录执行：

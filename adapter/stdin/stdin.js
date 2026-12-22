@@ -1,3 +1,5 @@
+import { installClient } from '../../lib/icqq/client.js'
+import { emitEvent, prepareEvent } from '../../lib/icqq/events.js'
 import fs from 'fs'
 import { createInterface } from 'readline'
 import common from '../../lib/common/common.js'
@@ -43,6 +45,7 @@ export default async function stdin () {
       }
     }
   }
+  installClient(Bot[uin])
 
   Bot.adapter.unshift(uin)
 
@@ -57,12 +60,12 @@ export default async function stdin () {
   function getInput() {
     rl.question('', async (input) => {
         common.info(uin, `系统信息：${input}`)
-        await pluginsLoader.deal(msg(input.trim()))
+        await pluginsLoader.deal(prepareEvent(msg(input.trim()), 'message'))
         getInput()
     })
 }
 getInput()
-  rl.on('line', async (input) => await Bot.emit('message', msg(input.trim())))
+  rl.on('line', async (input) => await emitEvent('message', msg(input.trim())))
   await common.init('Lain:restart:stdin')
 }
 

@@ -178,7 +178,7 @@ class QQBotIdMap {
       }
     }
     merge(group, Object.fromEntries(['group_name', 'group_finger_memo', 'group_class_text', 'group_tags',
-      'group_member_num', 'union_group_openid'].filter(key => value[key] !== undefined).map(key => [key, value[key]])))
+      'group_member_num', 'union_group_openid', 'owner_openid', 'owner_union_openid'].filter(key => value[key] !== undefined).map(key => [key, value[key]])))
     merge(user, {
       nickname: value.username || undefined,
       username: value.username || undefined,
@@ -711,6 +711,9 @@ class QQBotIdMap {
     }
     member.info.group_id = member.group_id
     member.info.user_id = member.user_id
+    member.info.card ??= e.sender.card
+    member.card = member.card || member.nickname
+    member.card_or_nickname = member.card
     member.is_admin = member.is_admin ?? (member.role === 'admin' || member.role === 'owner')
     member.is_owner = member.is_owner ?? (member.role === 'owner')
     e.member = member
@@ -736,7 +739,7 @@ class QQBotIdMap {
     e.img = this.getImageUrls(e.message)
 
     if (qq) {
-      e.getAvatarUrl = (size = 0) => e.qqbot_sender?.avatar || e.sender?.avatar || `https://q1.qlogo.cn/g?b=qq&s=${size}&nk=${qq}`
+      e.getAvatarUrl = (size = 0) => e.sender?.avatar || e.qqbot_sender?.avatar || `https://q1.qlogo.cn/g?b=qq&s=${size}&nk=${qq}`
     }
 
     if (isGroup) {
@@ -750,11 +753,17 @@ class QQBotIdMap {
         if (typeof qqbotGroup?.[method] === 'function') e.group[method] = qqbotGroup[method].bind(qqbotGroup)
       }
       e.group_id = groupQQ
+      e.group.group_id = groupQQ
       e.group_name = e.group_name || e.group?.name || String(groupQQ)
-      // ICQQ 兼容层也提供异步群权限方法。优先复用原生 QQBot 群对象，
-      // 在身份映射路由尚未建立时再直接调用 QQBot 的 bot_state 接口。
+      const officialGroup = Bot?.[qqbotSelfId]?.pickGroup?.(groupOpenid) || e.qqbot_bot?.pickGroup?.(groupOpenid)
+      // 群权限属于机器人，不能借用配对消息发送者或其他协议账号的权限。
+      const role = () => officialGroup?.getInfo ? officialGroup.info.bot_role : e.qqbot_group_state?.member_role
+      Object.defineProperties(e.group, {
+        is_admin: { configurable: true, enumerable: true, get: () => ['admin', 'owner'].includes(role()) },
+        is_owner: { configurable: true, enumerable: true, get: () => role() === 'owner' }
+      })
       const getGroupState = async () => {
-        if (typeof e.group?.getBotState === 'function') return await e.group.getBotState()
+        if (officialGroup?.getBotState) return officialGroup.getBotState()
         const permissionBot = [
           bot,
           e.qqbot_bot,
@@ -763,18 +772,19 @@ class QQBotIdMap {
         if (!permissionBot) throw new Error('QQBot 群权限查询失败：缺少 QQBot Bot 实例')
         return await permissionBot.getGroupBotState(groupOpenid || groupQQ)
       }
-      e.group.is_admin = async () => {
+      e.group.isAdmin = async () => {
         const state = await getGroupState()
         return ['admin', 'owner'].includes(state.member_role)
       }
-      e.group.is_owner = async () => {
+      e.group.isOwner = async () => {
         const state = await getGroupState()
         return state.member_role === 'owner'
       }
-      const officialGroup = Bot?.[qqbotSelfId]?.pickGroup?.(groupOpenid)
+      if (officialGroup?.getBotState) e.group.getBotState = officialGroup.getBotState.bind(officialGroup)
       if (officialGroup?.getInfo) {
+        e.group_name = officialGroup.info.group_name || e.group_name
         const info = () => ({ ...officialGroup.info, group_id: groupQQ })
-        for (const key of ['info', 'name', 'group_name', 'member_count', 'union_group_openid']) {
+        for (const key of ['info', 'name', 'group_name', 'member_count', 'union_group_openid', 'owner_id', 'owner_openid', 'owner_union_openid']) {
           Object.defineProperty(e.group, key, { configurable: true, enumerable: true,
             get: () => key === 'info' ? info() : info()[key === 'name' ? 'group_name' : key] })
         }
@@ -797,15 +807,19 @@ class QQBotIdMap {
         }
         const officialMember = officialGroup.pickMember(qq || e.member_openid || e.user_openid || e.user_id)
         if (e.member && officialMember) {
-          for (const method of ['mute', 'kick', 'setBlacklist', 'getAvatarUrl']) {
+          for (const method of ['mute', 'kick', 'setBlacklist']) {
             if (typeof officialMember[method] === 'function') e.member[method] = officialMember[method].bind(officialMember)
           }
+          e.member.getAvatarUrl = size => e.member.info.avatar || officialMember.getAvatarUrl?.(size) || e.getAvatarUrl?.(size)
           for (const method of ['renew', 'getInfo']) {
             if (typeof officialMember[method] !== 'function') continue
             e.member[method] = async () => {
               const info = { ...await officialMember[method](), group_id: groupQQ, user_id: qq || e.member.user_id }
               e.member.info = info
               for (const key of ['nickname', 'card', 'avatar', 'union_openid', 'role']) e.member[key] = info[key]
+              e.member.card = info.card || info.nickname
+              e.member.card_or_nickname = e.member.card
+              Object.assign(e.sender, { nickname: info.nickname, card: info.card, avatar: info.avatar, role: info.role })
               e.member.is_owner = info.role === 'owner'
               e.member.is_admin = ['owner', 'admin'].includes(info.role)
               return info
@@ -917,7 +931,7 @@ class QQBotIdMap {
         raw: bot?.adapter || qqbotBot?.adapter
       }
       wrapper.qqbot_bot = qqbotBot || bot?.qqbot_bot || null
-      for (const method of ['sendGroupCard', 'sendPrivateCard', 'replyGroupPrivate', 'getGroupInfo', 'getUserInfo', 'getFriendInfo', 'getStrangerInfo', 'pickMember', 'getGroupMemberList', 'getGroupMemberInfo', 'setGroupKick',
+      for (const method of ['getGroupAnnouncements', 'sendGroupCard', 'sendPrivateCard', 'replyGroupPrivate', 'getGroupInfo', 'getUserInfo', 'getFriendInfo', 'getStrangerInfo', 'pickMember', 'getGroupMemberList', 'getGroupMemberInfo', 'setGroupKick',
         'getGroupMemberPage', 'removeGroupMembers', 'getGroupBlacklist', 'getGroupBlacklistPage', 'setGroupMemberBlacklist']) {
         if (typeof qqbotBot?.[method] === 'function') wrapper[method] = qqbotBot[method].bind(qqbotBot)
       }
@@ -1022,14 +1036,17 @@ class QQBotIdMap {
         configurable: true
       })
 
-      bot.pickGroup = groupId => {
+      bot.pickGroup = (groupId, ...args) => {
         const route = bot.__qqbotIdMapRoutes?.groups?.get(this.normalizeQQ(groupId))
         if (route) {
           const targetBot = Bot?.[route.qqbotSelfId]
           const targetGroup = targetBot?.pickGroup?.(route.groupOpenid)
-          if (targetGroup) return targetGroup
+          if (targetGroup) {
+            targetGroup.group_id = this.normalizeQQ(groupId)
+            return targetGroup
+          }
         }
-        return originalPickGroup ? originalPickGroup(groupId) : {}
+        return originalPickGroup ? originalPickGroup(groupId, ...args) : {}
       }
       const originalPickMember = typeof bot.pickMember === 'function' ? bot.pickMember.bind(bot) : null
       bot.pickMember = (groupId, userId, ...args) => {
@@ -1532,12 +1549,17 @@ class QQBotIdMap {
 
     try {
       if (groupQQ) {
+        const profile = e.qqbot_bot?.pickGroup?.(openidGroupId)?.info
         const group = {
           ...(Bot.gl?.get(groupQQ) || {}),
           ...e.group?.info,
           group_id: groupQQ,
           uin: self_id,
           qqbot_group_id: openidGroupId
+        }
+        for (const key of ['admin_flag', 'owner_id', 'bot_role']) {
+          const descriptor = profile && Object.getOwnPropertyDescriptor(profile, key)
+          if (descriptor?.get) Object.defineProperty(group, key, descriptor)
         }
         Bot.gl?.set(groupQQ, group)
         Bot[self_id].gl?.set(groupQQ, group)

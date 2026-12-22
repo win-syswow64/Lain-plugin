@@ -1,3 +1,8 @@
+import { groupEvents, getAnnouncements } from './GroupUpdates.js'
+import { suggestions } from './Suggestions.js'
+import { Sender } from 'qq-group-bot/lib/entries/sender.js'
+import { installClient } from '../../lib/icqq/client.js'
+import { emitEvent } from '../../lib/icqq/events.js'
 import crypto from 'crypto'
 import fs from 'fs'
 import lodash from 'lodash'
@@ -43,7 +48,7 @@ export default class adapterQQBot {
     installQQBotAPIPolicy(sdk)
     /** 基本配置 */
     this.config = sdk.config
-    /** bot_state 仅 30 QPM；短时间内复用同一群的查询结果。 */
+    /** bot_state 30 QPS；短时间内复用同一群的查询结果。 */
     this.groupBotStateCache = new Map()
 
     /** 监听事件 */
@@ -59,8 +64,7 @@ export default class adapterQQBot {
         await QQBotIdMap.handleQQBotGroupMessage(data, async e => {
           await withQQBotAPIContext(e, async () => {
             QQBotIdMap.logDebug(this.id, 'QQBot传入云崽message.group', e)
-            await Bot.emit('message.group', e)
-            await Bot.emit('message', e)
+            await emitEvent('message.group', e)
           })
         })
       }
@@ -72,8 +76,7 @@ export default class adapterQQBot {
       if (data) {
         await QQBotIdMap.handleQQBotPrivateMessage(data, async e => {
           await withQQBotAPIContext(e, async () => {
-            await Bot.emit('message.private', e)
-            await Bot.emit('message', e)
+            await emitEvent('message.private', e)
           })
         })
       }
@@ -93,6 +96,7 @@ export default class adapterQQBot {
     for (const event of [
       'notice.group.increase',
       'notice.group.decrease',
+      ...Object.values(groupEvents),
       'notice.group.receive_open',
       'notice.group.receive_close',
       'notice.friend.increase',
@@ -147,7 +151,7 @@ export default class adapterQQBot {
       getGroupList: () => Bot[this.id].gl,
       getGuildList: () => Bot[this.id].tl,
       // 与 OneBotV11 适配器保持一致：此入口始终是主动私聊发送。
-      sendPrivateMsg: async (userId, msg) => await this.sendFriendMsg(userId, msg),
+      sendPrivateMsg: (userId, msg, options = {}) => this.sendFriendMsg(userId, msg, { suggest_prompt: options?.suggest_prompt }),
       replyGroupPrivate: (event, msg) => this.replyGroupPrivate(event, msg),
       sendGroupCard: (groupId, card, source) => this.sendCard('group', groupId, card, source),
       sendPrivateCard: (userId, card, source) => this.sendCard('user', userId, card, source),
@@ -174,6 +178,7 @@ export default class adapterQQBot {
       setGroupMemberBlacklist: (groupId, users, enabled) => this.membersAPI.setBlacklist(groupId, users, enabled),
       /** QQ Bot v2 群管理：群禁言与入群自动审批策略。 */
       getGroupMuteStatus: async groupId => await this.getGroupMuteStatus(groupId),
+      getGroupAnnouncements: (gid, options) => getAnnouncements(this, gid, options),
       getGroupBotState: async (groupId, options) => await this.getGroupBotState(groupId, options),
       setGroupMemberMute: async (groupId, userId, duration) => await this.setGroupMemberMute(groupId, userId, duration),
       setGroupMemberMutes: async (groupId, members) => await this.setGroupMemberMutes(groupId, members),
@@ -187,6 +192,7 @@ export default class adapterQQBot {
       executeJoinApprovalStrategy: async strategyId => await this.executeJoinApprovalStrategy(strategyId),
       updateJoinApprovalWhitelist: async (strategyId, op, users) => await this.updateJoinApprovalWhitelist(strategyId, op, users)
     }
+    installClient(Bot[this.id])
     /** 加载缓存中的群列表 */
     this.gmlList('gl')
     /** 加载缓存中的好友列表 */
@@ -205,7 +211,8 @@ export default class adapterQQBot {
     const [, scene = '', subType = ''] = String(event).split('.')
     const isGroup = scene === 'group'
     const rawGroupId = data.group_id || data.group_openid
-    const isRobotChange = isGroup && ['increase', 'decrease'].includes(subType) &&
+    const stateChange = isGroup && ['proactive_msg_change', 'recv_scope_change', 'admin', 'permission_change'].includes(subType)
+    const isRobotChange = stateChange || isGroup && ['increase', 'decrease'].includes(subType) &&
       (['GROUP_ADD_ROBOT', 'GROUP_DEL_ROBOT'].includes(data.qqbot_event_type) ||
         (!data.member_openid && !['GROUP_MEMBER_ADD', 'GROUP_MEMBER_REMOVE'].includes(data.qqbot_event_type)))
     const rawUserId = isGroup
@@ -243,6 +250,18 @@ export default class adapterQQBot {
     }
 
     if (isGroup && groupId) {
+      if (stateChange) {
+        this.groupBotStateCache.delete(this.stripQQBotId(rawGroupId))
+        if (subType === 'admin') {
+          this.membersAPI.forget(rawGroupId, data.member_openid)
+          // 通知仅携带身份，不能将其当作完整的 bot_state 返回。
+          if (['admin', 'owner', 'member'].includes(data.member_role)) {
+            this.groupBotStateCache.set(this.stripQQBotId(rawGroupId), {
+              value: { member_role: data.member_role }, partial: true, expires: Date.now() + 15000
+            })
+          }
+        }
+      }
       this.profilesAPI.observeGroup(rawGroupId, data)
       if (['increase', 'decrease'].includes(subType)) this.membersAPI.forget(rawGroupId, isRobotChange ? '' : rawUserId)
       if (isRobotChange && subType === 'decrease') {
@@ -264,7 +283,10 @@ export default class adapterQQBot {
         }
         if (subType === 'decrease') Bot[this.id]?.gml.get(groupId)?.delete(userId)
       }
-      notice.reply = msg => notice.group.sendMsg(msg)
+      const passive = data.event_id && (subType === 'recv_scope_change' || (isRobotChange && subType === 'increase'))
+      notice.reply = passive
+        ? msg => this.sendGroupMsg(rawGroupId, msg, { eventId: data.event_id, recvMsgSetting: data.recv_msg_setting })
+        : msg => notice.group.sendMsg(msg)
       QQBotIdMap.applyQQBotGroupNoticeMapping(notice)
     } else if (!isGroup && userId) {
       if (subType === 'decrease') {
@@ -423,16 +445,21 @@ export default class adapterQQBot {
       get name () { return profiles.groupInfo(groupID).group_name },
       get group_name () { return profiles.groupInfo(groupID).group_name },
       get member_count () { return profiles.groupInfo(groupID).member_count },
+      get owner_id () { return profiles.groupInfo(groupID).owner_id },
+      get owner_openid () { return profiles.groupInfo(groupID).owner_openid },
+      get owner_union_openid () { return profiles.groupInfo(groupID).owner_union_openid },
+      getAnnouncements: options => getAnnouncements(this, groupID, options),
       get union_group_openid () { return profiles.groupInfo(groupID).union_group_openid },
       getInfo: noCache => profiles.query('group', groupID, noCache),
       renew: () => profiles.query('group', groupID, true),
-      /** 查询机器人在群内是否为管理员；群主同时视为管理员。 */
-      is_admin: async () => {
+      get is_admin () { return profiles.groupInfo(groupID).admin_flag === true },
+      get is_owner () { return profiles.groupInfo(groupID).bot_role === 'owner' },
+      isAdmin: async () => {
         const state = await this.getGroupBotState(groupID)
         return ['admin', 'owner'].includes(state.member_role)
       },
       /** 查询机器人在群内是否为群主。 */
-      is_owner: async () => {
+      isOwner: async () => {
         const state = await this.getGroupBotState(groupID)
         return state.member_role === 'owner'
       },
@@ -501,7 +528,11 @@ export default class adapterQQBot {
       getInfo: noCache => profiles.query('user', userId, noCache),
       getSimpleInfo: () => profiles.query('user', userId),
       renew: () => profiles.query('user', userId, true),
-      sendMsg: async (msg) => await this.sendFriendMsg(userId, msg, { messageId: sourceMessageId, eventId: sourceEventId }),
+      sendMsg: (msg, options) => this.sendFriendMsg(userId, msg, { messageId: sourceMessageId, eventId: sourceEventId,
+        ...(options?.suggest_prompt !== undefined && { suggest_prompt: options.suggest_prompt }) }),
+      sendWithSuggestions: (msg, prompts) => this.sendFriendMsg(userId, msg, {
+        messageId: sourceMessageId, eventId: sourceEventId, suggest_prompt: prompts
+      }),
       sendCard: (card, options = {}) => this.sendCard('user', userId, card, { messageId: sourceMessageId, eventId: sourceEventId, ...options }),
       shareUrl: content => this.sendCard('user', userId, { type: 'share', data: content }, { messageId: sourceMessageId, eventId: sourceEventId }),
       shareMusic: (platform, id, details) => this.sendMusicCard('user', userId, platform, id, details, { messageId: sourceMessageId, eventId: sourceEventId }),
@@ -583,7 +614,7 @@ export default class adapterQQBot {
       setBlacklist: (enabled = true) => this.membersAPI.setBlacklist(groupId, [userId], enabled)
     }
     for (const key of ['nickname', 'card', 'avatar', 'union_openid']) {
-      Object.defineProperty(member, key, { enumerable: true, get: () => member.info[key] || '' })
+      Object.defineProperty(member, key, { enumerable: true, get: () => member.info[key] || (key === 'card' ? member.info.nickname : '') || '' })
     }
     return member
   }
@@ -607,7 +638,7 @@ export default class adapterQQBot {
     const groupOpenid = await this.resolveOpenid(groupId, 'group')
     const key = String(groupOpenid)
     const cached = this.groupBotStateCache.get(key)
-    if (!fresh && cached && cached.expires > Date.now()) {
+    if (!fresh && cached && !cached.partial && !cached.pending && cached.expires > Date.now()) {
       if (cached.error) {
         if (required) { await reportQQBotAPIError(cached.error); throw cached.error }
         return null
@@ -626,17 +657,17 @@ export default class adapterQQBot {
         if (!data || typeof data.allow_proactive_msg !== 'boolean' || !data.recv_msg_setting || !data.member_role) {
           throw new Error('QQ群状态接口返回字段不完整，无法验证群权限')
         }
-        this.groupBotStateCache.set(key, { value: data, expires: Date.now() + 15000 })
+        if (this.groupBotStateCache.get(key)?.pending === pending) this.groupBotStateCache.set(key, { value: data, expires: Date.now() + 15000 })
         return data
       })
       .catch(error => {
         const wrapped = normalizeRestrictedAPIError(this.sdk, error, {
           method: 'GET', path: `/v2/groups/${encodeURIComponent(groupOpenid)}/bot_state`
         })
-        this.groupBotStateCache.set(key, { error: wrapped, expires: Date.now() + 10000 })
+        if (this.groupBotStateCache.get(key)?.pending === pending) this.groupBotStateCache.set(key, { error: wrapped, expires: Date.now() + 10000 })
         throw wrapped
       })
-    this.groupBotStateCache.set(key, { pending })
+    this.groupBotStateCache.set(key, { pending, value: cached?.value, expires: cached?.expires })
     try { return await pending } catch (error) {
       if (required) { await reportQQBotAPIError(error); throw error }
       return null
@@ -1529,6 +1560,7 @@ export default class adapterQQBot {
         messageId: e.message_id || data.id,
         eventId: e.qqbot_event_id
       })
+      e.replyWithSuggestions = e.friend.sendWithSuggestions
       e.message_type = 'private'
       e.sub_type = 'friend'
     }
@@ -2464,12 +2496,11 @@ export default class adapterQQBot {
     }
     return new C2CStream({
       msgId: sourceMessageId,
-      // stream_messages 的 event_id 锚定入站消息；腾讯当前 SDK 默认同 msg_id。
-      eventId: sourceMessageId,
       throttleMs,
       logger,
       onClose: cleanup,
       send: async payload => await withImageScope(async () => {
+        if (payload.input_state === 20) return this.sdk.request.post(`/v2/users/${encodeURIComponent(userOpenid)}/stream_messages`, payload)
         const prepared = await this.prepareMarkdownUploads('user', userOpenid, [{ type: 'markdown', content: payload.content_raw }], mediaState)
         for (const attachment of prepared.attachments) {
           if (!sentAttachments.has(attachment.file_info)) {
@@ -2526,6 +2557,7 @@ export default class adapterQQBot {
 
   /** 发送私聊消息；未传入 source 时按主动消息发送，有上下文时使用被动回复字段。 */
   async sendFriendMsg(userId, data, source = {}) {
+    if (source?.suggest_prompt !== undefined) source = { ...source, suggest_prompt: suggestions(source.suggest_prompt) }
     return await withImageScope(() => this.sendFriendMsgWithImages(userId, data, source))
   }
 
@@ -2540,10 +2572,14 @@ export default class adapterQQBot {
 
     e.message.forEach(i => { if (i.type === 'text') e.msg = (e.msg || '') + (i.text || '').trim() })
     const { Pieces, reply } = await this.getQQBot(data, e)
+    if (source?.suggest_prompt && common.array(data).some(item => !['text', 'markdown', 'keyboard', 'button', 'reply'].includes(item.type))) {
+      throw new Error('自动建议仅支持单聊文本或 Markdown')
+    }
     let result
-    for (let i of Pieces) {
-      if (reply) i = Array.isArray(i) ? [...i, reply] : [i, reply]
-      const res = await this.sendQQBotPiece('user', userId, i, source)
+    for (const [index, piece] of Pieces.entries()) {
+      const i = reply ? [...[piece].flat(), reply] : piece
+      const sendSource = source?.suggest_prompt && index !== Pieces.length - 1 ? { ...source, suggest_prompt: undefined } : source
+      const res = await this.sendQQBotPiece('user', userId, i, sendSource)
       // OneBot 一条消息可能被拆分为多个官方消息；返回第一个消息 ID。
       result ||= res
       logger.debug('发送主动好友消息：', JSON.stringify(i))
@@ -2660,6 +2696,9 @@ export default class adapterQQBot {
     targetId = await this.resolveOpenid(targetId, 'group')
     return await withGroupAtAllLimit(this.id, targetId, async () => {
       const state = await this.getGroupBotState(targetId, { fresh: true, required: false })
+      if (state?.admin_permissions?.some(p => p.permission === 'at_all_members' && p.group_authorized === false)) {
+        throw new Error('QQBot @全体成员发送失败：群主未授权此权限')
+      }
       if (state && !['admin', 'owner'].includes(state.member_role)) {
         throw new Error('QQBot @全体成员发送失败：机器人需要该群管理员权限')
       }
@@ -2698,7 +2737,7 @@ export default class adapterQQBot {
             break
           } catch (error) {
             lastError = error
-            if (error.qqbot_material_final || error.qqbot_whitelist_denied || error.qqbot_at_all_final) throw error
+            if (error.qqbot_api_final || error.qqbot_material_final || error.qqbot_whitelist_denied || error.qqbot_at_all_final) throw error
             // Do not retry a timeout: the platform may already have accepted the message.
             if (!error.response && /timeout|timed out|ECONNRESET|ETIMEDOUT/i.test(error.message || '')) throw error
           }
@@ -2755,6 +2794,18 @@ export default class adapterQQBot {
     const normalized = content.filter(item => targetType === 'group' || item.type !== 'at').map(item => item.type === 'at' && targetType === 'group'
       ? { type: 'text', text: `<@${this.stripQQBotId(atTarget(item))}>` } : item)
     const pieces = context.eventId && !context.messageId ? [{ type: 'reply', event_id: context.eventId }, ...normalized] : normalized
+    if (targetType === 'user' && context.suggest_prompt) {
+      // Use the same SDK serializer for keyboards and reply IDs, without changing shared SDK state.
+      const sender = new Sender(this.sdk, `/v2/users/${encodeURIComponent(targetId)}`, pieces,
+        context.messageId ? { id: context.messageId } : undefined)
+      await sender.processMessage()
+      const payload = sender.messagePayload
+      if (sender.isFile || ![0, 2].includes(payload.msg_type ?? 0)) throw new Error('自动建议仅支持文本和 Markdown')
+      const { data } = await this.sdk.request.post(sender.baseUrl + '/messages', {
+        ...payload, msg_type: payload.msg_type ?? 0, suggest_prompt: context.suggest_prompt
+      })
+      return data
+    }
     return await sendWithAtAllLimit(this.id, targetType, targetId, content,
       () => send(encodeURIComponent(targetId), pieces, context.messageId ? { id: context.messageId } : undefined))
   }
@@ -2886,6 +2937,12 @@ export default class adapterQQBot {
     const sendSource = sourceEventId
       ? (sourceMessageId ? { messageId: sourceMessageId } : { eventId: sourceEventId })
       : sourceMessageId ? { messageId: sourceMessageId } : {}
+    if (targetType === 'user' && context.suggest_prompt) {
+      if (files.length || parts.some(isCardMessage) || !normalContent.some(i => ['text', 'markdown'].includes(i.type))) {
+        throw new Error('自动建议仅支持单聊文本或 Markdown')
+      }
+      sendSource.suggest_prompt = context.suggest_prompt
+    }
     const reference = context.message_reference ?? context.messageReference ?? reply?.id
     if (reference) sendSource.message_reference = typeof reference === 'string' ? { message_id: reference } : reference
     let result
@@ -3193,14 +3250,12 @@ export default class adapterQQBot {
       if (groupId) {
         QQBotIdMap.applyStoredMapping(data)
         await withQQBotAPIContext(data, async () => {
-          await Bot.emit('message.group', data)
-          await Bot.emit('message', data)
+          await emitEvent('message.group', data)
         })
       } else {
         await QQBotIdMap.handleQQBotPrivateMessage(data, async e => {
           await withQQBotAPIContext(e, async () => {
-            await Bot.emit('message.private', e)
-            await Bot.emit('message', e)
+            await emitEvent('message.private', e)
           })
         })
       }

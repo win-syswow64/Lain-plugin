@@ -11,7 +11,7 @@ import { installQQBotAPIPolicy } from '../adapter/QQBot/APIPolicy.js'
 const source = fs.readFileSync(new URL('../adapter/QQBot/index.js', import.meta.url), 'utf8')
 const methods = ['pickGroup(groupID, source = {}) {', 'pickFriend(userId, source = {}) {',
   'pickMember(groupID, userID) {', 'member(groupId, userId) {', 'getAvatarUrl(size = 0, id, groupId) {',
-  'async handleNotice (event, data = {}) {']
+  'async handleNotice (event, data = {}) {', 'async getGroupBotState (groupId, { fresh = false, required = true } = {}) {']
   .map(start => {
     const offset = source.indexOf(`  ${start}`)
     const end = source.indexOf('\n  }', offset)
@@ -57,6 +57,7 @@ function fixture (get = async () => { throw new Error('Unexpected network reques
   adapter.profilesAPI = new QQBotProfiles(adapter)
   adapter.membersAPI = new GroupMembers(adapter)
   Bot[app].pickGroup = (...args) => adapter.pickGroup(...args)
+  Bot[app].pickMember = (...args) => adapter.pickMember(...args)
   Bot[app].pickFriend = (...args) => adapter.pickFriend(...args)
   return adapter
 }
@@ -223,4 +224,66 @@ test('C2C ICQQ wrapper retains query APIs, proactive false, and reply context', 
   adapter.sendFriendMsg = async (...args) => { sent = args }
   await e.friend.sendMsg('回复')
   assert.equal(sent[2].messageId, 'INCOMING')
+})
+
+test('icqq reads bot privileges independently of sender, including demotion and expiry', async () => {
+  let role = 'member'
+  const adapter = fixture(async () => ({ data: { member_role: role, allow_proactive_msg: false, recv_msg_setting: 'all' } }))
+  adapter.profilesAPI.observeGroup('GROUP', { group_name: '群名称', owner_openid: 'MEMBER' })
+  const raw = adapter.pickGroup('GROUP')
+  assert.equal(raw.is_admin, false)
+  assert.equal(raw.info.owner_id, 10001)
+  await raw.getBotState()
+  const e = { self_id: app, bot: Bot[app], user_id: prefixed('MEMBER'), group_id: prefixed('GROUP'),
+    group_openid: 'GROUP', message_type: 'group', post_type: 'message', message: [],
+    sender: {}, qqbot_sender: { role: 'owner', nickname: '昵称', card: '', avatar: 'https://example.com/avatar' },
+    member: {}, group: raw }
+  QQBotIdMap.applyQQMapping(e, { qq: 10001, group_qq: 20001, qq_self_id: 30001,
+    source_event: { group_name: '旧群名', group: { is_admin: true }, member: { card: '旧名片' }, sender: {} } })
+  assert.equal(e.group_name, '群名称')
+  assert.equal(e.member.is_admin, true)
+  assert.equal(e.member.is_owner, true)
+  assert.equal(e.member.card, '昵称')
+  assert.equal(e.member.info.card, '')
+  assert.equal(e.member.getAvatarUrl(), e.getAvatarUrl())
+  const routed = e.bot.pickGroup(20001)
+  assert.equal(routed.group_id, 20001)
+  assert.equal(e.group.group_id, 20001)
+  for (role of ['member', 'owner', 'admin', 'member']) {
+    await e.group.getBotState({ fresh: true })
+    for (const group of [raw, routed, e.group, adapter.pickGroup(20001)]) {
+      assert.equal(group.is_admin, role !== 'member')
+      assert.equal(group.is_owner, role === 'owner')
+      assert.equal(group.info.admin_flag, group.is_admin)
+      assert.equal(group.owner_id, role === 'owner' ? 30001 : 10001)
+      assert.equal(await group.isAdmin(), group.is_admin)
+      assert.equal(await group.isOwner(), group.is_owner)
+    }
+    assert.equal(Bot[30001].gl.get(20001).admin_flag, role !== 'member')
+    assert.equal(adapter.pickGroup('OTHER').is_admin, false)
+  }
+  role = 'admin'
+  await raw.getBotState({ fresh: true })
+  adapter.groupBotStateCache.get('GROUP').expires = 0
+  assert.equal(e.group.is_admin, false)
+  assert.equal(Bot.gl.get(20001).admin_flag, false)
+  assert.equal(e.group.info.bot_role, undefined)
+})
+
+test('renew updates avatar and cleared card on the mapped event', async () => {
+  const adapter = fixture(async () => ({ data: { member_openid: 'MEMBER', username: '新昵称', member_nickname: '',
+    avatar: 'https://example.com/new', member_role: 'member' } }))
+  const e = { self_id: app, bot: Bot[app], user_id: prefixed('MEMBER'), group_id: prefixed('GROUP'),
+    group_openid: 'GROUP', message_type: 'group', post_type: 'message', message: [],
+    sender: {}, qqbot_sender: { role: 'admin', nickname: '昵称', card: '旧名片', avatar: 'https://example.com/old' },
+    member: {}, group: adapter.pickGroup('GROUP') }
+  QQBotIdMap.applyQQMapping(e, { qq: 10001, group_qq: 20001, qq_self_id: 30001 })
+  await e.member.renew()
+  assert.equal(e.member.card, '新昵称')
+  assert.equal(e.sender.card, '')
+  assert.equal(e.member.is_admin, false)
+  assert.equal(e.getAvatarUrl(), 'https://example.com/new')
+  assert.equal(e.member.getAvatarUrl(), e.getAvatarUrl())
+  assert.equal(e.bot.pickMember(20001, 10001).getAvatarUrl(), e.getAvatarUrl())
+  assert.equal(e.group.pickMember(10001).card, '新昵称')
 })

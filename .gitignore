@@ -67,3 +67,6 @@ QQBot.js
 
 # Local reference checkout; managed by its own Git repository.
 /Yunzai-QQBot-Plugin/
+
+/icqq/lib.zip
+/icqq/

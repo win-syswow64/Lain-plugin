@@ -1,3 +1,5 @@
+import { installClient } from '../../lib/icqq/client.js'
+import { emitEvent } from '../../lib/icqq/events.js'
 import MiaoCfg from '../../../../lib/config/config.js'
 import loader from '../../../../lib/plugins/loader.js'
 import common from '../../lib/common/common.js'
@@ -21,11 +23,11 @@ export default class adapterQQGuild {
   async StartBot() {
     this.sdk.on('message.guild', async (data) => {
       data = await this.GroupMessage(data)
-      data && Bot.emit('message', data)
+      if (data) await emitEvent('message', data)
     })
     this.sdk.on('message.private.direct', async (data) => {
       data = await this.GroupMessage(data, 'friend')
-      data && Bot.emit('message', data)
+      if (data) await emitEvent('message', data)
     })
 
     /** 按钮交互事件 */
@@ -95,8 +97,9 @@ export default class adapterQQGuild {
       pickUser: (userId) => this.pickFriend(userId),
       pickFriend: (userId) => this.pickFriend(userId),
       makeForwardMsg: async (data) => await common.makeForwardMsg(data),
-      getGroupMemberInfo: (group_id, user_id) => Bot.getGroupMemberInfo(group_id, user_id)
+      pickMember: (gid, uid) => this.pickMember(gid, uid)
     }
+    installClient(Bot[this.id])
 
     if (!this.config.allMsg) Bot[this.id].version.id = '公域'
     if (!Bot.adapter.includes(String(this.id))) Bot.adapter.push(String(this.id))
@@ -118,17 +121,18 @@ export default class adapterQQGuild {
     const group_id = `qg_${guild_id}-${channel_id}`
     const user_id = `qg_${userId}`
 
-    const is_owner = member.roles && (member.roles.includes('4') || false)
-    const is_admin = member.roles && (member.roles.includes('2') || false)
+    const is_owner = member?.roles && (member.roles.includes('4') || false)
+    const is_admin = member?.roles && (member.roles.includes('2') || false)
     const role = is_owner ? 'owner' : (is_admin ? 'admin' : 'member')
     const group_name = await this.getGroupName(src_guild_id || guild_id, channel_id, friend)
 
+    Bot[this.id].fl.set(user_id, { user_id, nickname, avatar, guild_id: src_guild_id || guild_id })
     data.data = e
     data.uin = this.id // ???鬼知道哪来的这玩意，icqq都没有...
     data.adapter = 'QQGuild'
     data.user_id = user_id
     data.group_id = group_id
-    data.sub_type = friend || 'normal'
+    data.sub_type = friend ? 'friend' : 'normal'
     data.message_type = friend ? 'private' : 'group'
     data.time = data.timestamp
     data.atme = false
@@ -172,11 +176,8 @@ export default class adapterQQGuild {
       title: '', // 头衔
       user_id, // 用户ID
       getAvatarUrl: () => avatar,
-      kick: async () => await this.kick(),
-      mute: async () => await this.mute(),
-      recallMsg: async () => await data.recall(),
-      sendMsg: async (msg, quote) => await data.reply(msg, quote),
-      setAdmin: async () => await this.setAdmin()
+      recallMsg: async () => data.group.recallMsg(data.message_id),
+      sendMsg: async (msg, quote) => await data.reply(msg, quote)
     }
     let { message, raw_message, log_message, ToString } = await this.getMessage(data.message)
     data.message = message
@@ -256,17 +257,24 @@ export default class adapterQQGuild {
   /** 好友对象 */
   pickFriend(userId) {
     return {
-      sendMsg: async (group_id, msg) => await this.sendFriendMsg(group_id, userId, msg),
+      sendMsg: async (msg, source) => {
+        if (typeof msg === 'string' && msg.startsWith('qg_') && source !== undefined) {
+          return this.sendFriendMsg(msg, userId, source)
+        }
+        const guild = Bot[this.id].fl.get(userId)?.guild_id
+        if (!guild) throw new Error('QQGuild 私信需要来源频道')
+        return this.sendFriendMsg(String(guild), userId, msg)
+      },
       makeForwardMsg: async (data) => await common.makeForwardMsg(data),
       getChatHistory: async () => [],
-      getAvatarUrl: async (size = 0, userID) => `https://q1.qlogo.cn/g?b=qq&s=${size}&nk=${userID.split('-')[1] || this.id}`
+      getAvatarUrl: () => Bot[this.id].fl.get(userId)?.avatar || ''
     }
   }
 
   pickMember(groupID, userID) {
     return {
-      member: this.member(groupID, userID),
-      getAvatarUrl: (size = 0, userID) => `https://q1.qlogo.cn/g?b=qq&s=${size}&nk=${userID.split('-')[1] || this.id}`
+      info: { ...Bot[this.id].fl.get(userID), group_id: groupID, user_id: userID },
+      getAvatarUrl: () => Bot[this.id].fl.get(userID)?.avatar || ''
     }
   }
 
@@ -401,6 +409,7 @@ export default class adapterQQGuild {
           return result
         } catch (error) {
           lastError = error
+          if (error.qqbot_api_final) throw error
           if (!error.response && /timeout|timed out|ECONNRESET|ETIMEDOUT/i.test(error.message || '')) throw error
         }
       }
@@ -793,7 +802,7 @@ export default class adapterQQGuild {
     }
 
     common.mark('Lain-plugin', '频道按钮点击: [' + (data.group_id || '') + ', ' + data.user_id + '] ' + msg)
-    Bot.emit('message', data)
+    await emitEvent('message', data)
   }
 
   buildButton (e, btn, style = 0) {

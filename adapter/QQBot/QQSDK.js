@@ -1,3 +1,4 @@
+import { registerGroupEvents } from './GroupUpdates.js'
 import { Bot as QQBot } from 'qq-group-bot'
 import EventIndex from 'qq-group-bot/lib/event/index.js'
 import Constans from 'qq-group-bot/lib/constans.js'
@@ -69,7 +70,7 @@ export default class QQSDK {
     /** 创建机器人 */
     this.sdk = new QQBot(this.config)
     if (!this.config.sandbox) this.sdk.request.defaults.baseURL = 'https://api.bot.qq.com'
-    installQQBotAPIPolicy(this.sdk)
+    installQQBotAPIPolicy(this.sdk, () => this.getAccessToken(true))
     this.patchSessionManager()
     this.patchLogger()
 
@@ -251,6 +252,7 @@ export default class QQSDK {
     if (Constans.Intends.GROUP_MEMBER_EVENT === undefined) Constans.Intends.GROUP_MEMBER_EVENT = 1 << 24
 
     // 成员事件与机器人事件使用相同的 ICQQ 通知名，由原始事件名区分对象。
+    registerGroupEvents(EventIndex)
     EventIndex.QQEvent.GROUP_MEMBER_ADD = 'notice.group.increase'
     EventIndex.QQEvent.GROUP_MEMBER_REMOVE = 'notice.group.decrease'
     for (const eventName of ['notice.group.increase', 'notice.group.decrease']) {

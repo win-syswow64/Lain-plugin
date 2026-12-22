@@ -1,5 +1,4 @@
 import fs from 'fs'
-import pm2 from 'pm2'
 import { exec } from 'child_process'
 
 let state = false
@@ -26,9 +25,18 @@ export class AdapterRestart extends plugin {
   }
 
   async restart () {
+    if (!this.e?.adapter) return false
     if (state) return true
     state = true
-    if (!this.e?.adapter) return false
+    // PM2 is supplied by the host and is only needed for this command.
+    let pm2
+    try {
+      pm2 = (await import('pm2')).default
+    } catch (error) {
+      state = false
+      logger.error(error)
+      return this.e.reply('无法加载 PM2，请检查 Miao-Yunzai 的进程管理配置。')
+    }
     this.key = `Lain:restart:${this.e.adapter}`
     // "Lain:restart:QQBot"
     await this.e.reply('开始执行重启，请稍等...')

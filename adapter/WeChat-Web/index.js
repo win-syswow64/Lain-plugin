@@ -1,3 +1,5 @@
+import { installClient } from '../../lib/icqq/client.js'
+import { emitEvent } from '../../lib/icqq/events.js'
 import fs from 'fs'
 import path from 'path'
 import fetch from 'node-fetch'
@@ -74,10 +76,10 @@ export default class StartWeChat4u {
         pickUser: (userId) => this.pickFriend(userId),
         pickFriend: (userId) => this.pickFriend(userId),
         makeForwardMsg: async (data) => await common.makeForwardMsg(data),
-        getGroupMemberInfo: (groupId, userId) => Bot.getGroupMemberInfo(groupId, userId),
         readMsg: async () => await common.recvMsg(this.id, 'WeXin', true),
         MsgTotal: async (type) => await common.MsgTotal(this.id, 'WeXin', type, true)
       }
+      installClient(Bot[this.id])
       /** 保存id到adapter */
       if (!Bot.adapter.includes(String(this.id))) Bot.adapter.push(String(this.id))
     })
@@ -98,7 +100,7 @@ export default class StartWeChat4u {
     this.bot.on('message', async msg => {
       msg = await this.msg(msg)
       if (!msg) return
-      Bot.emit('message', msg)
+      await emitEvent('message', msg)
     })
 
     /** 登出 */
@@ -294,37 +296,28 @@ export default class StartWeChat4u {
   }
 
   /** 处理回复消息格式、回复日志 */
+  pickGroup (id) {
+    return this.pickFriend(id)
+  }
+
+  pickFriend (id) {
+    const peer = String(id).replace(/^wx_/, '')
+    return {
+      sendMsg: msg => this.reply(peer, msg),
+      recallMsg: msgId => this.bot.revokeMsg(msgId, peer),
+      makeForwardMsg: data => common.makeForwardMsg(data)
+    }
+  }
+
   async reply (peer_id, msg) {
     const message = await this.message(msg)
-    message.forEach(async i => {
-      /** 延迟下防止过快发送失败 */
+    let result
+    for (const item of message) {
       await common.sleep(300)
-      try {
-        const res = await this.bot.sendMsg(i, peer_id)
-        // common.info(this.id, `发送消息：${JSON.stringify(i)}`)
-        return {
-          seq: res.MsgID,
-          rand: 1,
-          time: parseInt(Date.now() / 1000),
-          message_id: res.MsgID
-        }
-      } catch (err) {
-        const res = await this.bot.sendMsg(`发送消息失败：${err?.tips || err}`, peer_id)
-        common.info(this.id, `发送消息：${`发送消息失败：${err?.tips || err}`}`)
-        return {
-          seq: res.MsgID,
-          rand: 1,
-          time: parseInt(Date.now() / 1000),
-          message_id: res.MsgID
-        }
-      }
-    })
-
-    /** 群名称 */
-    // const group_name = this.bot.contacts[msg.FromUserName].getDisplayName().replace('[群] ', '')
-    // const log = !/^@@/.test(from) ? `发送好友消息(${this.name})：[${nickname}(${from})]` : `发送群消息(${this.name})：[${group_name}(${from})]`
-    // const data = { id, msg, log }
-    // return await this.type(data, reply)
+      const res = await this.bot.sendMsg(item, peer_id)
+      result = { seq: res.MsgID, rand: 1, time: Math.floor(Date.now() / 1000), message_id: res.MsgID }
+    }
+    return result
   }
 
   /** 转换yunzai过来的消息 */

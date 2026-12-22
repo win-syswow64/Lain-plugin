@@ -1,3 +1,5 @@
+import { installClient } from '../../lib/icqq/client.js'
+import { emitEvent } from '../../lib/icqq/events.js'
 import fs from "fs";
 import _ from "lodash";
 import path from "path";
@@ -53,13 +55,13 @@ const botIntents = [
  * Discord适配器
  */
 export default class Discord {
-    constructor() {
+    constructor(auto = true) {
         this.adapter = "Discord";
         this.botCfg = YAML.parse(fs.readFileSync(path.join(process.cwd(), 'config', 'config', 'bot.yaml'), 'utf8'));
         this.cfgPath = path.join(process.cwd(), "plugins", "Lain-plugin", "config", "config", "Discord.yaml");
 
         const cfg = YAML.parse(fs.readFileSync(this.cfgPath, "utf8"));
-        if (cfg.autoConnect) { this.autoConnect(); }
+        if (auto && cfg.autoConnect) { this.autoConnect(); }
     }
 
     /**
@@ -77,7 +79,13 @@ export default class Discord {
             for (const item of cfg.bot) {
                 if (Bot?.adapter?.includes(`${item.uin}`)) { continue; }
 
-                await this.connect(item.token);
+                // Keep SDK listeners and selectors bound to one account.
+                const account = new Discord(false);
+                try {
+                    await account.connect(item.token);
+                } catch (error) {
+                    common.error(this.adapter, "账号连接失败", error);
+                }
             }
         }
 
@@ -92,23 +100,12 @@ export default class Discord {
     async connect(token) {
         this.bot = new Client({ intents: botIntents, partials: [Partials.Channel] });
         await this.bot.login(token);
-        let botInfo;
-        await new Promise(resolve => {
-            this.bot.once("ready", () => {
-                botInfo = {
-                    id: this.bot.user.id,
-                    name: this.bot.user.username,
-                    displayName: this.bot.user.displayName,
-                    avatar: this.bot.user.avatarURL(),
-                    banner: this.bot.user.bannerURL(),
-                    mfa: this.bot.user.mfaEnabled,
-                    createAt: this.bot.user.createdTimestamp,
-                };
-                resolve();
-            })
-        });
-
-        if (!botInfo || _.isEmpty(botInfo)) { common.error(`Lain-plugin`, `Discord连接失败`); return false; }
+        if (!this.bot.isReady()) await new Promise(resolve => this.bot.once("ready", resolve));
+        const botInfo = {
+            id: this.bot.user.id,
+            name: this.bot.user.username,
+            avatar: this.bot.user.avatarURL()
+        };
 
         this.id = `dc_${botInfo.id}`;
 
@@ -139,7 +136,7 @@ export default class Discord {
             roles: new Map(),
 
             // 各种方法...
-            pickFriend: async (user_id) => await this.pickFriend(this.id, user_id),
+            pickFriend: (user_id) => this.pickFriend(this.id, user_id),
             get pickUser() { return this.pickFriend; },
 
             pickGroup: (group_id) => this.pickGroup(this.id, group_id),
@@ -150,6 +147,7 @@ export default class Discord {
             readMsg: async () => common.recvMsg(this.id, "Discord", true),
             MsgTotal: async (type) => common.MsgTotal(this.id, "Discord", type, true),
         }
+        installClient(Bot[this.id])
 
         // 注册适配器
         if (!Bot?.adapter?.includes(String(this.id))) { Bot.adapter.push(String(this.id)); }
@@ -157,14 +155,14 @@ export default class Discord {
         // 消息监听
         this.bot.on("messageCreate", async data => {
             const message = await this.dcToIcqq(this.id, data);
-            if (message) { Bot.emit("message", message); }
+            if (message) { await emitEvent("message", message); }
             return true;
         });
 
         // 消息更新监听
         this.bot.on("messageUpdate", async (oldData, newData) => {
             const message = await this.messageUpdate(this.id, oldData, newData);
-            if (message) { Bot.emit("message", message); }
+            if (message) { await emitEvent("message", message); }
             return true;
         });
 
@@ -172,7 +170,7 @@ export default class Discord {
         this.bot.on("interactionCreate", async data => {
             if (data.isButton()) {
                 const message = await this.ButtonCallback(this.id, data);
-                if (message) { Bot.emit("message", message); }
+                if (message) { await emitEvent("message", message); }
             }
             else { common.warn(this.id, `未知交互类型: ${data.type}`); }
 
@@ -182,7 +180,7 @@ export default class Discord {
         // 加入群监听
         this.bot.on("guildMemberAdd", async member => {
             const event = await this.guildMemberAdd(this.id, member);
-            if (event) { Bot.emit("notice", event); }
+            if (event) { await emitEvent("notice", event); }
             return true;
         });
 
@@ -370,7 +368,7 @@ export default class Discord {
 
             data.friend = await this.pickFriend(id, data.user_id);
 
-            data.channel = data.friend.channel;
+            data.channel = event.channel || data.friend.channel;
             data.recallMsg = async () => data.channel.messages.fetch(data.message_id).then(msg => msg.delete()).catch(err => common.error(id, `撤回消息失败: ${err}`));
 
             // Event本身携带有reply方法, 此处保留为调试使用.
@@ -776,19 +774,17 @@ export default class Discord {
      * @returns {Promise<void>}
      */
     async guildMemberAdd(id, member) {
-        common.info(id, `新成员加入: ${member.author?.globalName || member.author?.username}(${member.user.id})`);
-
-        // 重新加载下群成员信息
+        const user = member.user;
+        const nickname = user.globalName || user.username;
+        common.info(id, `新成员加入: ${nickname}(${user.id})`);
         await this.loadMembers(id);
-
+        const channel = member.guild.systemChannelId || member.channelId;
         return {
-            group: this.pickGroup(id, `dc_${member.channelId}`),
-            group_id: `dc_${member.channelId}`,
-            nickname: `${member.author?.globalName || member.author?.username || "未知用户"}`,
-            notice_type: "group",
-            post_type: "notice",
-            request_type: "increase",
-            user_id: `dc_${member.author.id}`
+            bot: Bot[id], self_id: id, nickname,
+            guild_id: member.guild.id,
+            group_id: channel ? `dc_${channel}` : undefined,
+            notice_type: "group", post_type: "notice", sub_type: "increase",
+            user_id: `dc_${user.id}`
         };
     }
 
@@ -801,7 +797,7 @@ export default class Discord {
     pickGroup(id, group_id) {
         if (!group_id) { common.error(id, `获取群失败: group_id不能为空`); return false; }
 
-        if (!group_id.startsWith("dc_")) {
+        if (!String(group_id).startsWith("dc_")) {
             group_id = `dc_${group_id}`;
         }
         const groupInfo = Bot[id].gl.get(group_id);
@@ -809,8 +805,8 @@ export default class Discord {
         const group = {
             ...groupInfo,
             channel: Bot[id].sdk.channels.cache.get(group_id.replace(/^dc_/, "")),
-            group_id: groupInfo.id,
-            group_name: groupInfo.name || group_id,
+            group_id,
+            group_name: groupInfo?.name || group_id,
             self_id: id,
             bot: Bot[id],
         }
@@ -820,12 +816,12 @@ export default class Discord {
             sendMsg: (message, quote = false) => this.sendMsg(group, message, quote),
             sendFile: file => this.sendMsg(group, { type: "file", file }),
             // 频道没有图标, 用频道图标代替
-            getAvatarUrl: () => { return groupInfo.guild.iconURL() },
+            getAvatarUrl: () => { return groupInfo?.guild?.iconURL() },
             makeForwardMsg: message => this.makeForwardMsg(id, message),
             recallMsg: message_id => group.channel.messages.fetch(message_id).then(msg => msg.delete()).catch(err => common.error(id, `撤回消息失败: ${err}`)),
             pickMember: user_id => this.pickMember(id, group_id, user_id),
             getChatHistory: async message_id => this.getChatHistory(id, group, message_id),
-            getMemberMap: async () => await Bot[id].gml.get(`dc_${groupInfo.guildId}`),
+            getMemberMap: async () => await Bot[id].gml.get(`dc_${groupInfo?.guildId}`),
         };
     }
 
@@ -839,7 +835,7 @@ export default class Discord {
     pickMember(id, group_id, user_id) {
         if (!group_id || !user_id) { common.error(id, `获取群成员失败: group_id和user_id不能为空`); return false; }
 
-        if (typeof user_id === "string" && !group_id.startsWith("dc_")) {
+        if (!String(group_id).startsWith("dc_")) {
             group_id = `dc_${group_id}`;
         } else if (typeof group_id === "number") { group_id = `dc_${group_id}`; }
 
@@ -850,7 +846,7 @@ export default class Discord {
         // 机器人本身无法直接被获取到, 需要特殊处理
         let userInfo;
         if (user_id !== id) {
-            userInfo = getUserInfo(id, user_id);
+            userInfo = Bot[id].gml.get(`dc_${groupInfo?.guildId}`)?.get(user_id) || getUserInfo(id, user_id);
         }
         else {
             userInfo = {};
@@ -873,7 +869,7 @@ export default class Discord {
             channel: Bot[id].sdk.channels.cache.get(group_id),
             self_id: id,
             bot: Bot[id],
-            group_id: groupInfo.id,
+            group_id,
             user_id: userInfo.id,
         }
 
@@ -881,7 +877,7 @@ export default class Discord {
             ...member,
             ...this.pickFriend(id, user_id),
             getInfo: () => { return userInfo },
-            getAvatarUrl: () => { return user_id === id ? Bot[id].avatar : userInfo.user.avatarURL() },
+            getAvatarUrl: () => { return user_id === id ? Bot[id].avatar : userInfo.user?.avatarURL() },
         }
     }
 
@@ -891,51 +887,29 @@ export default class Discord {
      * @param {String|number} user_id 用户id
      * @returns {Object} | 返回好友对象
      */
-    async pickFriend(id, user_id) {
-        if (!user_id) { common.error(id, `获取好友失败: user_id不能为空`); return false; }
-
-        if (typeof user_id === "string" && !user_id.startsWith("dc_")) {
-            user_id = `dc_${user_id}`;
-        } else if (typeof user_id === "number") { user_id = `dc_${user_id}`; }
-
-        let friend;
-        if (user_id !== id) {
-            const userInfo = getUserInfo(id, user_id);
-            let channel = Bot[id].sdk.users.cache.get(user_id.replace(/^dc_/, "")).dmChannel;
-            if (!channel) { channel = await Bot[id].sdk.users.cache.get(user_id.replace(/^dc_/, "")).createDM(); }
-
-            friend = {
-                ...userInfo,
-                channel,
-                user_id: userInfo.id,
-                user_name: userInfo.username,
-                self_id: id,
-                bot: Bot[id],
-            }
-        }
-        else {
-            const userInfo = Bot[id].user;
-            friend = {
-                ...userInfo,
-                nickname: userInfo.name,
-                user_name: userInfo.name,
-                user_id: id,
-                qq: id,
-                sex: "unknown",
-                bot: Bot[id],
-                avatar: Bot[id].avatar,
-                joinedTimestamp: Date.now()
-            }
-        }
-
+    pickFriend(id, user_id) {
+        const raw = String(user_id).replace(/^dc_/, "");
+        const uid = `dc_${raw}`;
+        const users = Bot[id].sdk.users;
+        const user = users.cache.get(raw);
+        const friend = {
+            self_id: id, bot: Bot[id], user_id: uid,
+            channel: user?.dmChannel, user,
+            nickname: user?.globalName || user?.username || Bot[id].fl.get(uid)?.nickname,
+        };
+        // icqq pickFriend is synchronous. Open a DM only when an operation needs it.
+        const ready = async () => {
+            friend.channel ??= await (user || await users.fetch(raw)).createDM();
+            return friend;
+        };
         return {
             ...friend,
-            sendMsg: (message, quote = false) => this.sendMsg(friend, message, quote),
-            sendFile: file => this.sendMsg(friend, { type: "file", file }),
-            getAvatarUrl: () => { return user_id === id ? userInfo.avatar : userInfo?.user?.avatarURL() },
+            sendMsg: async (message, quote = false) => this.sendMsg({ ...await ready() }, message, quote),
+            sendFile: async file => this.sendMsg({ ...await ready() }, { type: "file", file }),
+            getAvatarUrl: () => user?.displayAvatarURL() || "",
             makeForwardMsg: message => this.makeForwardMsg(id, message),
-            recallMsg: message_id => friend.channel.messages.fetch(message_id).then(msg => msg.delete()).catch(err => common.error(id, `撤回消息失败: ${err}`)),
-            getChatHistory: message_id => this.getChatHistory(id, friend, message_id),
+            recallMsg: async message_id => (await ready()).channel.messages.fetch(message_id).then(msg => msg.delete()),
+            getChatHistory: async (message_id, count) => this.getChatHistory(id, await ready(), message_id, count),
         };
     }
 
@@ -1164,7 +1138,7 @@ function getUserInfo(id, user_id) {
 
     let userInfo;
     for (const key of Bot[id].gml.keys()) {
-        if (Array.from(Bot[id].gml.get(key).keys()).includes(user_id)) {
+        if (Bot[id].gml.get(key).has(user_id)) {
             userInfo = Bot[id].gml.get(key).get(user_id);
             break;
         }

@@ -1,3 +1,5 @@
+import { installClient } from '../../lib/icqq/client.js'
+import { emitEvent } from '../../lib/icqq/events.js'
 import fs from "fs";
 import _ from "lodash";
 import path from "path";
@@ -8,14 +10,14 @@ import common from "../../lib/common/common.js";
 import Runtime from "../../../../lib/plugins/runtime.js";
 
 export default class Kook {
-    constructor() {
+    constructor(auto = true) {
         this.adapter = "Kook";
         this.cfgPath = path.join(process.cwd(), "plugins", "Lain-plugin", "config", "config", "Kook.yaml");
         this.card_theme = ["primary", "success", "danger", "warning", "info", "secondary", "none"];
 
         const cfg = YAML.parse(fs.readFileSync(this.cfgPath, "utf-8"));
 
-        if (cfg.autoConnect) {
+        if (auto && cfg.autoConnect) {
             this.autoConnect();
         }
     }
@@ -33,7 +35,13 @@ export default class Kook {
                 // 如果已经连接过了, 则跳过
                 if (Bot?.adapter?.includes(`${item.uin}`)) { continue; }
 
-                await this.connect(item.token);
+                // Keep SDK listeners and selectors bound to one account.
+                const account = new Kook(false);
+                try {
+                    await account.connect(item.token);
+                } catch (error) {
+                    common.error(this.adapter, "账号连接失败", error);
+                }
             }
         }
     }
@@ -83,7 +91,7 @@ export default class Kook {
             pickGroup: group_id => this.pickGroup(this.id, group_id),
 
             getGroupArray: () => this.getGroupArray(this.id),
-            getGroupList: () => this.getGroupList(this.id),
+            getGroupList: () => Bot[this.id].gl,
             getGroupMap: () => this.getGroupMap(this.id),
 
             getUserIntimacy: (user_id) => this.getUserIntimacy(this.id, user_id),
@@ -91,6 +99,7 @@ export default class Kook {
             readMsg: async () => await common.recvMsg(this.id, "Kook", true),
             MsgTotal: async (type) => await common.MsgTotal(this.id, "Kook", type, true),
         }
+        installClient(Bot[this.id])
 
         if (!Bot.adapter.includes(String(this.id))) { Bot.adapter.push(String(this.id)); }
 
@@ -355,7 +364,7 @@ export default class Kook {
         } catch { }
 
         // 传递给喵崽
-        await Bot.emit('message', data);
+        await emitEvent('message', data);
     }
 
     // 构造按钮点击事件并传递给喵崽
@@ -422,7 +431,7 @@ export default class Kook {
             data.friend = { ...this.pickFriend(id, data.user_id) }
         }
 
-        await Bot.emit('message', data);
+        await emitEvent('message', data);
     }
 
     // 群消息更新处理函数, 格式化消息并传递给makeMessage
@@ -483,26 +492,23 @@ export default class Kook {
     // 进裙事件
     async increaseEvent(id, event) {
         // 重载该服务器的用户列表
-        await this.loadUserList(id, [event.guildId]);
-
-        // 获取用户信息
-        const userInfo = await Bot[id].gml.get(event.guildId).get(`ko_${event.body?.user_id}`);
-
-        const guildInfo = await Bot[id].guilds.get(`${event.guildId}`);
-
+        const guild = `ko_${String(event.guildId).replace(/^ko_/, "")}`;
+        await this.loadUserList(id, [guild]);
+        const uid = `ko_${event.body.user_id}`;
+        const user = Bot[id].gml.get(guild)?.get(uid);
+        const channel = Bot[id].guilds.get(guild)?.welcome_channel_id;
         const newEvent = {
-            // 这里应该pickGroup一下, 但得抓一下event.body里面的数据, 看看到底是啥...
-            group: await this.pickGroup(id, guildInfo?.welcome_channel_id) || {},
-            group_id: guildInfo?.welcome_channel_id || "",
-            nickname: userInfo?.nickname || userInfo?.username || "未知用户",
+            bot: Bot[id], self_id: id, guild_id: guild,
+            group_id: channel ? `ko_${channel}` : undefined,
+            nickname: user?.nickname || user?.username || "未知用户",
             notice_type: "group",
             post_type: "notice",
             sub_type: "increase",
-            user_id: event.body?.user_id,
+            user_id: uid,
         }
 
         // 然后再emit一下, 交给喵崽处理...
-        await Bot.emit('notice', newEvent);
+        await emitEvent('notice', newEvent);
     }
 
     // TODO: 褪裙事件
@@ -525,7 +531,7 @@ export default class Kook {
         }
 
         // 然后再emit一下, 交给喵崽处理...
-        // await Bot.emit('notice', newEvent);
+        // await emitEvent('notice', newEvent);
     }
 
     // 上线事件, 不过椰奶没有处理这个事件的方法, 等我想起来了再说...
@@ -541,7 +547,7 @@ export default class Kook {
             user_id: event.body?.userId,
         }
         // 然后再emit一下, 交给喵崽处理...
-        // await Bot.emit('notice', newEvent);
+        // await emitEvent('notice', newEvent);
     }
 
     // 下线事件, 不过椰奶没有处理这个事件的方法, 等我想起来了再说...
@@ -557,7 +563,7 @@ export default class Kook {
             user_id: event.body?.userId,
         }
         // 然后再emit一下, 交给喵崽处理...
-        // await Bot.emit('notice', newEvent);
+        // await emitEvent('notice', newEvent);
     }
 
     // 群聊消息撤回事件
@@ -568,7 +574,7 @@ export default class Kook {
         if (userId == this.id) { return false; }
 
         const newEvent = {
-            // 这里应该pickGroup一下, 但得抓一下event.body里面的数据, 看看到底是啥...
+            bot: Bot[id], self_id: id,
             group: await this.pickGroup(id, `ko_${event.body?.channel_id}`),
             adapter: "Kook",
             group_id: `ko_${event.body?.channel_id}`,
@@ -586,7 +592,7 @@ export default class Kook {
             user_id: userId,
         }
         // 然后再emit一下, 交给喵崽处理...
-        await Bot.emit('notice', newEvent);
+        await emitEvent('notice', newEvent);
     }
 
     // 私聊消息撤回事件
@@ -601,6 +607,7 @@ export default class Kook {
 
         const newEvent = {
             // 这里应该pickFriend一下, 但得抓一下event.body里面的数据, 看看到底是啥...
+            bot: Bot[id], self_id: id,
             friend: await this.pickFriend(id, userId),
             message_id: event.body?.msg_id,
             adapter: "Kook",
@@ -617,7 +624,7 @@ export default class Kook {
         }
 
         // 然后再emit一下, 交给喵崽处理...
-        await Bot.emit('notice', newEvent);
+        await emitEvent('notice', newEvent);
     }
 
     // 构造事件并传递给对应的处理函数, 如果有未知消息类型则会打印警告
@@ -783,6 +790,7 @@ export default class Kook {
 
     // 选中一个群, 返回一个群对象
     pickGroup(id, group_id) {
+        group_id = String(group_id);
         const groupInfo = Bot[id].gl.get(group_id.startsWith("ko_") ? group_id : `ko_${group_id}`) || {};
         const i = {
             ...Bot[id].gl.get(group_id),
@@ -792,6 +800,7 @@ export default class Kook {
         }
         return {
             ...i,
+            group_id: `ko_${i.group_id}`,
             sendMsg: msg => this.sendGroupMsg(i, msg),
             sendFile: file => { this.sendGroupMsg(i, { type: "file", file: file }) },
             recallMsg: message_id => this.recallMsg(i, message_id => i.bot.sdk.API.message.delete(message_id), message_id),
@@ -819,6 +828,8 @@ export default class Kook {
 
     // 选中一个群员, 返回一个群员对象
     pickMember(id, group_id, user_id) {
+        group_id = String(group_id);
+        user_id = String(user_id);
         const i = {
             ...Bot[id].fl.get(user_id),
             self_id: id,
@@ -829,6 +840,8 @@ export default class Kook {
         return {
             ...this.pickFriend(id, user_id),
             ...i,
+            group_id: `ko_${i.group_id}`,
+            user_id: `ko_${i.user_id}`,
             getInfo: () => this.getMemberInfo(i),
             getAvatarUrl: async () => (await this.getMemberInfo(i)).avatar,
         }
@@ -846,6 +859,7 @@ export default class Kook {
 
     // 选中一个好友, 返回一个好友对象
     pickFriend(id, user_id) {
+        user_id = String(user_id);
         const i = {
             ...Bot[id].fl.get(user_id),
             self_id: id,
@@ -854,6 +868,7 @@ export default class Kook {
         }
         return {
             ...i,
+            user_id: `ko_${i.user_id}`,
             sendMsg: msg => this.sendFriendMsg(i, msg),
             sendFile: file => this.sendFriendMsg(i, { type: "file", file: file }),
             recallMsg: message_id => this.recallMsg(i, message_id => i.bot.sdk.API.message.delete(message_id), message_id),
@@ -1523,20 +1538,20 @@ export default class Kook {
         if (guildList.length === 0) { logger.warn(`没有获取到服务器列表`); return false; }
 
         for (const guild_id of guildList) {
+            const users = new Map();
             for await (const { data, err } of Bot[id].sdk.API.guild.userList({ guildId: guild_id.replace(/^ko_/, '') })) {
                 if (err) {
                     common.error(id, `获取用户列表错误: ${err}`); continue;
                 }
 
                 if (data.items.length > 0) {
-                    const userMap = new Map();
                     for (const user of data.items) {
                         const user_id = `ko_${user.id}`;
                         user.qq = user_id;
                         user.sex = "unknown";
-                        userMap.set(user_id, user);
+                        users.set(user_id, user);
                     }
-                    Bot[id].gml.set(guild_id, userMap);
+                    Bot[id].gml.set(guild_id, users);
                 }
                 else {
                     const guildInfo = Bot[id].guilds.get(guild_id);
@@ -1624,7 +1639,7 @@ function getUserInfo(id, user_id) {
 
     let userInfo;
     for (const key of Bot[id].gml.keys()) {
-        if (Array.from(Bot[id].gml.get(key).keys()).includes(user_id)) {
+        if (Bot[id].gml.get(key).has(user_id)) {
             userInfo = Bot[id].gml.get(key).get(user_id);
             break;
         }

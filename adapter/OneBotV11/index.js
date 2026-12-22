@@ -1,3 +1,6 @@
+import { oneBotMethods, pickMember, memberMap, updateMember, sendOneBot } from '../../lib/icqq/onebot.js'
+import { installClient } from '../../lib/icqq/client.js'
+import { emitEvent } from '../../lib/icqq/events.js'
 import { randomUUID } from 'crypto'
 import path from 'path'
 import { WebSocketServer } from 'ws'
@@ -62,28 +65,14 @@ class OneBotV11 {
   }
 
   /** 消息事件 */
-async message (data) {
-  const e = await this.ICQQEvent(data)
-
-  if (data.message_type === "group") {
-    const handled = await QQBotIdMap.handleQQGroupMessage(e, async event => {
-      await Bot.emit('message.group', event)
-      await Bot.emit('message', event)
-    })
-    if (handled) return
-    await Bot.emit('message.group', e)
-  } else {
-    const handled = await QQBotIdMap.handleQQPrivateMessage(e, async event => {
-      await Bot.emit('message.private', event)
-      await Bot.emit('message', event)
-    })
-    if (handled) return
-    await Bot.emit('message.private', e)
+  async message (data) {
+    const event = await this.ICQQEvent(data)
+    const emit = e => emitEvent('message', e)
+    const handled = data.message_type === 'group'
+      ? await QQBotIdMap.handleQQGroupMessage(event, emit)
+      : await QQBotIdMap.handleQQPrivateMessage(event, emit)
+    if (!handled) await emit(event)
   }
-
-  await Bot.emit('message', e)
-}
-
 
   /** 自身消息事件 */
   async message_sent (data) {
@@ -92,7 +81,7 @@ async message (data) {
     await common.sleep(1500)
     if (await redis.get(`OneBotV11:${this.id}:${data.message_id}`)) return
     /** 转置消息后给喵崽 */
-    await Bot.emit('message', await this.ICQQEvent(data))
+    await emitEvent('message', await this.ICQQEvent(data))
   }
 
   /** 通知事件 */
@@ -124,7 +113,7 @@ async message (data) {
         } else {
           common.info(this.id, `群消息撤回：[${data.group_id}]${data.operator_id} 撤回 ${data.user_id}的消息 ${data.message_id} `)
         }
-        return await Bot.emit('notice.group', await this.ICQQEvent(data))
+        return await emitEvent('notice.group', await this.ICQQEvent(data))
       case 'group_increase': {
         data.notice_type = 'group'
         let subType = data.sub_type
@@ -143,8 +132,7 @@ async message (data) {
           }
         }
         const e = await this.ICQQEvent(data);
-        await Bot.emit('notice.group', e)
-        return await Bot.emit('notice.group.increase', e)
+        return await emitEvent('notice.group.increase', e)
       }
       case 'group_decrease': {
         switch (data.sub_type) {
@@ -169,39 +157,16 @@ async message (data) {
             : `成员[${data.user_id}]退出群聊[${data.group_id}}]`)
         }
         const e = await this.ICQQEvent(data);
-        await Bot.emit('notice.group', e)
-        return await Bot.emit('notice.group.decrease', e)
+        return await emitEvent('notice.group.decrease', e)
       }
       case 'group_admin': {
         data.notice_type = 'group'
         data.set = data.sub_type === 'set'
         data.sub_type = 'admin'
-        if (this.id === data.user_id) {
-          let gml = await Bot[this.id].gml.get(data.group_id)
-          gml[this.id] = { ...gml.get(this.id) }
-          if (data.set) {
-            gml[this.id].role = 'admin'
-            common.info(this.id, `机器人[${this.id}]在群[${data.group_id}]被设置为管理员`)
-          } else {
-            gml[this.id].role = 'member'
-            common.info(this.id, `机器人[${this.id}]在群[${data.group_id}]被取消管理员`)
-          }
-          Bot[this.id].gml.set(data.group_id, { ...gml })
-        } else {
-          let gml = await Bot[this.id].gml.get(data.group_id)
-          gml[data.user_id] = { ...gml.get(data.user_id) }
-          if (data.set) {
-            gml[data.user_id].role = 'admin'
-            common.info(this.id, `成员[${data.user_id}]在群[${data.group_id}]被设置为管理员`)
-          } else {
-            gml[data.user_id].role = 'member'
-            common.info(this.id, `成员[${data.user_id}]在群[${data.group_id}]被取消管理员`)
-          }
-          Bot[this.id].gml.set(data.group_id, { ...gml })
-        }
-        const e = await this.ICQQEvent(data);
-        await Bot.emit('notice.group', e)
-        return await Bot.emit('notice.group.admin', e)
+        data.user_id ??= data.target_id
+        updateMember(Bot[this.id], data.group_id, data.user_id, { role: data.set ? 'admin' : 'member' })
+        common.info(this.id, `群[${data.group_id}]成员[${data.user_id}]管理员权限：${data.set}`)
+        return await emitEvent('notice.group.admin', await this.ICQQEvent(data))
       }
       case 'group_ban': {
         data.notice_type = 'group'
@@ -223,8 +188,7 @@ async message (data) {
         // 异步加载或刷新该群的群成员列表以更新禁言时长
         this.loadGroupMemberList(data.group_id)
         const e = await this.ICQQEvent(data);
-        await Bot.emit('notice.group', e)
-        return await Bot.emit('notice.group.ban', e)
+        return await emitEvent('notice.group.ban', e)
       }
       case 'poke':
       common.info("poke")
@@ -232,13 +196,13 @@ async message (data) {
           common.info(this.id, `好友[${data.user_id}]戳了戳[${data.target_id}]`)
           data.notice_type = 'friend'
           data.operator_id = data.user_id
-          return await Bot.emit('notice.friend', await this.ICQQEvent(data))
+          return await emitEvent('notice.friend', await this.ICQQEvent(data))
         } else {
           common.info(this.id, `群[${data.group_id}]成员[${data.user_id}]戳了戳[${data.target_id}]`)
           data.notice_type = 'group'
           data.operator_id = data.user_id
           data.user_id = data.target_id
-          return await Bot.emit('notice.group', await this.ICQQEvent(data))
+          return await emitEvent('notice.group', await this.ICQQEvent(data))
         }
       case 'notify':
         switch (data.sub_type) {
@@ -258,11 +222,7 @@ async message (data) {
           }
           case 'title': {
             common.info(this.id, `群[${data.group_id}]成员[${data.user_id}]获得头衔[${data.title}]`)
-            let gml = Bot[this.id].gml.get(data.group_id)
-            let user = gml.get(data.user_id)
-            user.title = data.title
-            gml[data.user_id] = user
-            Bot[this.id].gml.set(data.group_id, gml)
+            updateMember(Bot[this.id], data.group_id, data.user_id, { title: data.title })
             break
           }
           default:
@@ -283,12 +243,8 @@ async message (data) {
       }
       case 'group_card': {
         common.info(this.id, `群[${data.group_id}]成员[${data.user_id}]群名片变成为${data.card_new}`)
-        let gml = Bot[this.id].gml.get(data.group_id)
-        let user = gml.get(data.user_id)
-        user.card = data.card_new
-        gml[data.user_id] = user
-        Bot[this.id].gml.set(data.group_id, gml)
-        return await Bot.emit('notice.group', await this.ICQQEvent(data))
+        updateMember(Bot[this.id], data.group_id, data.user_id, { card: data.card_new })
+        return await emitEvent('notice.group', await this.ICQQEvent(data))
       }
       case 'friend_recall':
         data.sub_type = 'recall'
@@ -298,10 +254,10 @@ async message (data) {
           data = { ...data, ...fl }
         } catch { }
         common.info(this.id, `好友消息撤回：[(${data.user_id})] ${data.message_id}`)
-        return await Bot.emit('notice.friend', await this.ICQQEvent(data))
+        return await emitEvent('notice.friend', await this.ICQQEvent(data))
       default:
     }
-    return await Bot.emit('notice', await this.ICQQEvent(data))
+    return await emitEvent('notice', await this.ICQQEvent(data))
   }
 
   /** 请求事件 */
@@ -361,7 +317,7 @@ async message (data) {
         break
       }
     }
-    return await Bot.emit('request', await this.ICQQEvent(data))
+    return await emitEvent('request', await this.ICQQEvent(data))
   }
 
   /** 注册Bot */
@@ -380,16 +336,10 @@ async message (data) {
       tiny_id: String(this.id),
       avatar: `https://q1.qlogo.cn/g?b=qq&s=0&nk=${this.id}`,
       sendApi: async (action, params) => await this.sendApi(action, params),
-      pickMember: (group_id, user_id) => this.pickMember(group_id, user_id),
-      pickUser: (user_id) => this.pickFriend(Number(user_id)),
-      pickFriend: (user_id) => this.pickFriend(Number(user_id)),
-      pickGroup: (group_id) => this.pickGroup(Number(group_id)),
+      ...oneBotMethods(this, api),
       setEssenceMessage: async (msg_id) => await this.setEssenceMessage(msg_id),
-      sendPrivateMsg: async (user_id, msg) => await this.sendFriendMsg(Number(user_id), msg),
-      getGroupMemberInfo: async (group_id, user_id, no_cache) => await this.getGroupMemberInfo(Number(group_id), Number(user_id), no_cache),
       removeEssenceMessage: async (msg_id) => await this.removeEssenceMessage(msg_id),
       makeForwardMsg: async (message) => await this.makeForwardMsg(message),
-      getMsg: (msg_id) => '',
       quit: (group_id) => this.quit(group_id),
       getFriendMap: () => Bot[this.id].fl,
       getGroupList: () => Bot[this.id].gl,
@@ -416,6 +366,7 @@ async message (data) {
         }
       })
     }
+    installClient(Bot[this.id])
 
     const version_info = await api.SendApi(this.id, 'get_version_info', {})
     /** 获取版本信息 */
@@ -536,14 +487,10 @@ async message (data) {
   /** 群对象 */
   pickGroup (group_id) {
     const name = Bot[this.id].gl.get(group_id)?.group_name || group_id
-    const is_admin = Bot[this.id].gml.get(group_id)?.get(this.id)?.role === 'admin'
-    const is_owner = Bot[this.id].gml.get(group_id)?.get(this.id)?.role === 'owner'
     return {
       name,
-      is_admin: is_owner || is_admin,
-      is_owner,
       /** 发送消息 */
-      sendMsg: async (msg) => await this.sendGroupMsg(group_id, msg),
+      sendMsg: (msg, source) => this.sendGroupMsg(group_id, msg, source),
       /** 撤回消息 */
       recallMsg: async (msg_id) => await this.recallMsg(msg_id),
       /** 制作转发 */
@@ -561,14 +508,14 @@ async message (data) {
       /** 设置管理 */
       setAdmin: async (qq, type) => await api.set_group_admin(this.id, group_id, qq, type),
       /** 踢 */
-      kickMember: async (qq, reject_add_request = false) => { await api.set_group_kick(this.id, group_id, qq, reject_add_request); return true },
+      kickMember: async (qq, message, block = false) => { await api.set_group_kick(this.id, group_id, qq, typeof message === 'boolean' ? message : block); return true },
       /** 头衔 **/
       setTitle: async (qq, title, duration) => { await api.set_group_special_title(this.id, group_id, qq, title); return true },
       /** 修改群名片 **/
       setCard: async (qq, card) => await api.set_group_card(this.id, group_id, qq, card),
       pickMember: (id) => this.pickMember(group_id, id),
       /** 获取群成员列表 */
-      getMemberMap: async () => await this.getMemberMap(group_id),
+      getMemberMap: refresh => this.getMemberMap(group_id, refresh),
       /** 设置精华 */
       setEssenceMessage: async (msg_id) => await this.setEssenceMessage(msg_id),
       /** 移除群精华消息 **/
@@ -611,7 +558,7 @@ async message (data) {
   /** 好友对象 */
   pickFriend (user_id) {
     return {
-      sendMsg: async (msg) => await this.sendFriendMsg(user_id, msg, false),
+      sendMsg: (msg, source) => this.sendFriendMsg(user_id, msg, source),
       recallMsg: async (msg_id) => await this.recallMsg(msg_id),
       makeForwardMsg: async (message) => await this.makeForwardMsg(message),
       getAvatarUrl: (size = 0) => `https://q1.qlogo.cn/g?b=qq&s=${size}&nk=${user_id}`,
@@ -641,33 +588,12 @@ async message (data) {
   }
 
   /** 群员对象 */
-  pickMember (group_id, user_id, refresh = false, cb = () => { }) {
-    if (!refresh) {
-      /** 取缓存！！！别问为什么，因为傻鸟同步 */
-      let member = Bot[this.id].gml.get(group_id)?.get(user_id) || {}
-      member.info = { ...member }
-      member.getAvatarUrl = (size = 0) => `https://q1.qlogo.cn/g?b=qq&s=${size}&nk=${user_id}`
-      return member
-    } else {
-      api.get_group_member_info(this.id, group_id, user_id, true).then(res => {
-        if (typeof cb === 'function') {
-          cb(res)
-        }
-      })
-      return {}
-    }
+  pickMember (group_id, user_id) {
+    return pickMember(Bot[this.id], group_id, user_id)
   }
 
-  /** 群成员列表 */
-  async getMemberMap (group_id) {
-    let group_Member = Bot[this.id].gml.get(group_id)
-    if (group_Member && Object.keys(group_Member) > 0) return group_Member
-    group_Member = new Map()
-    let member_list = await api.get_group_member_list(this.id, group_id)
-    member_list.forEach(user => {
-      group_Member.set(user.user_id, user)
-    })
-    return group_Member
+  getMemberMap (group_id, refresh) {
+    return memberMap(Bot[this.id], api, group_id, refresh)
   }
 
   /** 频道成员列表 */
@@ -780,18 +706,6 @@ async message (data) {
     return res?.message === '成功' ? '加精成功' : res?.message
   }
 
-  /** 获取群成员信息 */
-  async getGroupMemberInfo (group_id, user_id, refresh) {
-    /** 被自己坑了 */
-    if (user_id == '88888' || user_id == 'stdin') user_id = this.id
-    try {
-      let member = await api.get_group_member_info(this.id, group_id, user_id, refresh)
-      return member
-    } catch {
-      return { card: 'OneBotV11', nickname: 'OneBotV11' }
-    }
-  }
-
   /** 退群 */
   async quit (group_id) {
     return await api.set_group_leave(this.id, group_id)
@@ -880,11 +794,8 @@ async message (data) {
           group_name = group_id
         }
         e.log_message && common.info(this.id, `<群:${group_name || group_id}><用户:${sender?.card || sender?.nickname}(${user_id})> -> ${e.log_message}`)
-        /** 手动构建member */
         e.member = {
-          ...this.pickMember(group_id, user_id),
-          is_admin: sender?.role === 'admin' || false,
-          is_owner: sender?.role === 'owner' || false,
+          ...pickMember(Bot[this.id], group_id, user_id, sender),
           /** 禁言 */
           mute: async (time) => await api.set_group_ban(this.id, group_id, user_id, time)
         }
@@ -973,7 +884,7 @@ async message (data) {
     /** 点赞 */
     e.sendLike = async (user_id, times) => await api.send_like(this.id, user_id, times)
     /** 获取对应用户头像 */
-    e.getAvatarUrl = (size = 0) => `https://q1.qlogo.cn/g?b=qq&s=${size}&nk=${user_id}`
+    e.getAvatarUrl = (size = 0) => e.sender?.avatar || e.member?.getAvatarUrl?.(size) || `https://q1.qlogo.cn/g?b=qq&s=${size}&nk=${user_id}`
 
     /** 添加适配器标识 */
     e.adapter = 'OneBotV11'
@@ -1266,35 +1177,18 @@ async message (data) {
  * @param {boolean} quote - 是否引用回复
  */
   async sendReplyMsg (e, group_id, user_id, msg, quote) {
-    let { message, raw_message, node } = await this.getOneBotV11(msg)
-
-    if (quote) {
-      message.unshift({ type: 'reply', data: { id: String(e.message_id) } })
-      raw_message = '[回复]' + raw_message
-    }
-
-    if (group_id) return await api.send_group_msg(this.id, group_id, message, raw_message, node)
-    return await api.send_private_msg(this.id, user_id, message, raw_message, node)
+    const source = quote ? e : undefined
+    return group_id
+      ? this.sendGroupMsg(group_id, msg, source)
+      : this.sendFriendMsg(user_id, msg, source)
   }
 
-  /**
-   * 发送好友消息 - 主动消息
-   * @param {number} user_id - 好友QQ
-   * @param {string|object|array} msg - 消息内容
-   */
-  async sendFriendMsg (user_id, msg) {
-    const { message, raw_message, node } = await this.getOneBotV11(msg)
-    return await api.send_private_msg(this.id, user_id, message, raw_message, node)
+  async sendFriendMsg (uid, msg, source) {
+    return sendOneBot(api, this.id, 'private', uid, await this.getOneBotV11(msg), source)
   }
 
-  /**
-   * 发送群消息 - 主动消息
-   * @param {number} group_id - 群聊QQ
-   * @param {string|object|array} msg - 消息内容
-   */
-  async sendGroupMsg (group_id, msg) {
-    const { message, raw_message, node } = await this.getOneBotV11(msg)
-    return await api.send_group_msg(this.id, group_id, message, raw_message, node)
+  async sendGroupMsg (gid, msg, source) {
+    return sendOneBot(api, this.id, 'group', gid, await this.getOneBotV11(msg), source)
   }
 
   /**

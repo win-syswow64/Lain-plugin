@@ -1,4 +1,4 @@
-import sizeOf from 'image-size'
+import sharp from 'sharp'
 import QrCode from 'qrcode'
 import get_urls from 'get-urls'
 import fs from 'fs'
@@ -122,7 +122,7 @@ Bot.uploadQQ = async function (file, uin = Bot.uin) {
   } catch (e) {
     throw new Error('上传图片失败', e)
   }
-  const { width, height } = sizeOf(buffer)
+  const { width, height } = await sharp(buffer).metadata()
   const md5 = crypto.createHash('md5').update(buffer).digest('hex').toUpperCase()
   const url = `https://gchat.qpic.cn/gchatpic_new/0/0-0-${md5}/0?term=2`
   return { width, height, url, md5 }
@@ -157,7 +157,7 @@ Bot.FileToUrl = async function (file, type = 'image') {
 
   /** 图片需要计算多两个参数 */
   if (type === 'image') {
-    const { width, height } = sizeOf(buffer)
+    const { width, height } = await sharp(buffer).metadata()
     File.width = width
     File.height = height
   }
