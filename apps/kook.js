@@ -1,7 +1,6 @@
 import YAML from "yaml";
 import fs from "fs";
 import path from "path";
-import Kook from "../adapter/Kook/index.js";
 import common from '../lib/common/common.js'
 
 const kookCfgPath = path.join(process.cwd(), "plugins", "Lain-plugin", "config", "config", "Kook.yaml");
@@ -65,8 +64,7 @@ export class kookCfg extends plugin {
         await fs.writeFileSync(kookCfgPath, YAML.stringify(cfg));
 
         e.reply("KOOK设置成功, 正在尝试重新连接KOOK");
-        const kookInstance = new Kook();
-        if (!cfg.autoConnect) { kookInstance.connect(token); }
+        await Bot.lain.connections.setManual('Kook', token)
     }
 
     // 开启/关闭卡片发送
@@ -103,7 +101,7 @@ export class kookCfg extends plugin {
         cfg.autoConnect = /开启|启用/.test(e.raw_message) ? true : false;
 
         await fs.writeFileSync(kookCfgPath, YAML.stringify(cfg));
-        e.reply(`KOOK自动连接已${cfg.autoConnect ? "开启" : "关闭"}, 重启后生效~`);
+        e.reply(`KOOK自动连接已${cfg.autoConnect ? "开启" : "关闭"}`);
     }
 
     // KOOK上线
@@ -114,10 +112,9 @@ export class kookCfg extends plugin {
         const num = parseInt(/^#kook(\d+)?上线$/.exec(e.raw_message)[1]);
 
         if (!data.bot || data.bot.length === 0) { e.reply("KOOK账号未初始化, 请先使用 '#kook设置'+token 初始化账号"); return false; }
-        else if (num === undefined || num === NaN) {
+        else if (Number.isNaN(num)) {
             for (const item of data.bot) {
-                const kookInstance = new Kook();
-                if (!data.autoConnect) { await kookInstance.connect(item.token); }
+                await Bot.lain.connections.setManual('Kook', item.token)
                 common.sleep( 5 * 1000 );
             }
             e.reply(`所有Kook账号已全部上线`);
@@ -126,8 +123,7 @@ export class kookCfg extends plugin {
             e.reply(`序号错误`);
         }
         else {
-            const kookInstance = new Kook();
-            if (!data.autoConnect) { await kookInstance.connect(data.bot[num - 1].token); }
+            await Bot.lain.connections.setManual('Kook', data.bot[num - 1].token)
             e.reply(`第${num}个Kook账号 ${data.bot[num -1].name} 已上线`);
         }
     }
@@ -139,7 +135,7 @@ export class kookCfg extends plugin {
         const num = parseInt(/^#kook(\d+)?下线$/.exec(e.raw_message)[1]);
         const kookList = Array.from(Bot?.adapter).filter(item => { return item.toString().startsWith('ko_') }) || [];
 
-        if (num === undefined || num === NaN) {
+        if (Number.isNaN(num)) {
             if (kookList.length === 0) {
                 e.reply("目前没有KOOK账号在线");
                 return false;

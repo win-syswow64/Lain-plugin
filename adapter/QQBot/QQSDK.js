@@ -89,6 +89,21 @@ export default class QQSDK {
     }
   }
 
+  async stop () {
+    this.stopped = true
+    this.clearReconnectTimer()
+    clearTimeout(this.tokenRefreshTimer)
+    if (!this.sdk) return
+    this.sdk.lainStopped = true
+    this.sdk.removeAllListeners()
+    const manager = this.sdk.sessionManager
+    // A gateway lookup that started before stop() can finish after the socket was closed.
+    manager.connect = () => {}
+    manager.startListen = () => {}
+    manager.sendWs = () => {}
+    await manager.stop()
+  }
+
   /** 修改 sdk 日志为喵崽日志，确保启动阶段的重试日志也能正常输出。 */
   patchLogger () {
     this.sdk.logger = {
@@ -118,7 +133,7 @@ export default class QQSDK {
     manager.getWsUrl = () => this.getWsUrl()
 
     manager.start = async () => {
-      if (manager.userClose) return
+      if (this.stopped || manager.userClose) return
       if (this.connectingPromise) return this.connectingPromise
 
       const connect = sdkStart().catch(err => {
@@ -192,6 +207,7 @@ export default class QQSDK {
 
   /** 到期前刷新 token；刷新失败后仍会在 30 秒后继续尝试。 */
   scheduleTokenRefresh (afterSeconds) {
+    if (this.stopped) return
     clearTimeout(this.tokenRefreshTimer)
     const delay = Math.max(1, Number(afterSeconds) || 30) * 1000
     this.tokenRefreshTimer = setTimeout(() => {
@@ -205,7 +221,7 @@ export default class QQSDK {
   /** 网络错误后指数退避重连，避免超时时形成高频请求。 */
   scheduleReconnect (err) {
     const manager = this.sdk.sessionManager
-    if (manager.userClose || this.reconnectTimer) return
+    if (this.stopped || manager.userClose || this.reconnectTimer) return
 
     const maxRetry = Number(this.config.maxRetry)
     const retryLimit = Number.isFinite(maxRetry) && maxRetry >= 0 ? maxRetry : 10

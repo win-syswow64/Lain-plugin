@@ -24,6 +24,7 @@
     "Discord": "0.0.1"
   },
   "dependencies": {
+    "acorn": "^8.11.3",
     "axios": "^1.6.7",
     "chokidar": "^3.6.0",
     "conventional-changelog-cli": "^4.1.0",

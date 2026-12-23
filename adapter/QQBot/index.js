@@ -130,6 +130,7 @@ export default class adapterQQBot {
       Bot.Button.extract = QQBotButton.extract
     }
 
+    if (this.sdk.lainStopped) return
     Bot[this.id] = {
       sdk: this.sdk,
       config: this.config,
@@ -152,6 +153,8 @@ export default class adapterQQBot {
       getGuildList: () => Bot[this.id].tl,
       // 与 OneBotV11 适配器保持一致：此入口始终是主动私聊发送。
       sendPrivateMsg: (userId, msg, options = {}) => this.sendFriendMsg(userId, msg, { suggest_prompt: options?.suggest_prompt }),
+      // 被动群回复只传官方 msg_id，不改变原 sendGroupMsg 主动消息语义。
+      replyGroupMsg: (groupId, msg, messageId) => this.sendGroupMsg(groupId, msg, { messageId }),
       replyGroupPrivate: (event, msg) => this.replyGroupPrivate(event, msg),
       sendGroupCard: (groupId, card, source) => this.sendCard('group', groupId, card, source),
       sendPrivateCard: (userId, card, source) => this.sendCard('user', userId, card, source),
@@ -1118,11 +1121,24 @@ export default class adapterQQBot {
     }
   }
 
+  // 与收到的 message 分开通知，避免机器人回复再次触发插件。
+  notifySent (type, target, id, message, stream = false) {
+    try {
+      Bot.emit('lain.webqq.sent', {
+        id: String(this.id), type: type === 'group' ? 'group' : 'friend',
+        peer: this.formatQQBotId(target), mid: String(id), message, stream
+      })
+    } catch {
+      // 展示异常不能导致官方接口重试。
+    }
+  }
+
   /** 发送响应的 ext_info.ref_idx 可还原用户后来引用的机器人消息 ID。 */
   async cacheSentMessage (type, targetId, result, message = []) {
     const id = result?.id || result?.message_id
     if (!id) return
     const target = await this.getMessageCacheTarget(type, targetId)
+    this.notifySent(type, target, id, message)
     const msgIdx = result?.ext_info?.ref_idx
     const record = {
       id: String(id),
@@ -1483,8 +1499,8 @@ export default class adapterQQBot {
     await this.cacheIncomingMessage(e, data, isGroup)
 
     /** 获取匹配的按钮行（供自动附加） */
-    const getAutoButtons = async () => {
-      try { return await this.getReplyAutoButtons(e) } catch { return false }
+    const getAutoButtons = async replaceOnly => {
+      try { return await this.getReplyAutoButtons(e, replaceOnly) } catch { return false }
     }
 
     /** 构建快速回复消息（自动附加按钮插件） */
@@ -1496,11 +1512,11 @@ export default class adapterQQBot {
         item?.type === 'keyboard' || item?.type === 'button' || QQBotButton.isButton(item)
       )
       const isProfilePanel = /^#面板(?:\s*\d{9,10})?$/.test(String(e.msg || ''))
-      if ((!hasExplicitButtons || isProfilePanel) && await this.hasAutoButtonContent(msg)) {
-        const btnRows = await getAutoButtons()
+      if (await this.hasAutoButtonContent(msg)) {
+        const btnRows = await getAutoButtons(hasExplicitButtons && !isProfilePanel)
         if (btnRows?.length) {
-          const content = isProfilePanel
-            ? common.array(msg).filter(item => item?.type !== 'keyboard' && item?.type !== 'button')
+          const content = hasExplicitButtons || isProfilePanel
+            ? common.array(msg).filter(item => item?.type !== 'keyboard' && item?.type !== 'button' && !QQBotButton.isButton(item))
             : common.array(msg)
           msg = [...content, ...btnRows]
         }
@@ -1508,8 +1524,8 @@ export default class adapterQQBot {
       return await this.sendReplyMsg(e, msg, quote)
     })
     e.markdown = async (msg, options = {}) => await withImageScope(async () => {
-      if (!options.buttons && !options.button && await this.hasAutoButtonContent(msg)) {
-        const btnRows = await getAutoButtons()
+      if (await this.hasAutoButtonContent(msg)) {
+        const btnRows = await getAutoButtons(!!(options.buttons || options.button))
         if (btnRows?.length) options = { ...options, buttons: btnRows }
       }
       return await this.sendMarkdownReplyMsg(e, msg, options)
@@ -2058,7 +2074,8 @@ export default class adapterQQBot {
     return false
   }
 
-  async getReplyAutoButtons (e) {
+  async getReplyAutoButtons (e, replaceOnly = false) {
+    if (replaceOnly) return this.button(e, true)
     const cache = getImageScope()?.autoButtons
     if (cache?.has(e)) return await cache.get(e)
     const task = this.button(e)
@@ -2442,25 +2459,32 @@ export default class adapterQQBot {
   }
 
   /** 按钮添加 */
-  async button(e) {
+  async button(e, replaceOnly = false) {
     try {
       // 合并后的扩展文件含有来自多个旧文件的规则；按规则原优先级统一排序。
       const rules = []
       for (const module of Button) {
         for (const rule of module.plugin.rule) {
+          const custom = Button.customizations?.get(module, rule)
+          if (custom?.disabled || (replaceOnly && !(custom?.replaceKeyboard ?? rule.replaceKeyboard))) continue
           rules.push({
             module,
             rule,
-            priority: Number(rule.priority ?? module.plugin.priority),
+            custom,
+            priority: Number(custom?.priority ?? rule.priority ?? module.plugin.priority),
             source: String(rule.sourceFile ?? module.plugin._path ?? '')
           })
         }
       }
       rules.sort((a, b) => a.priority - b.priority || a.source.localeCompare(b.source, 'zh-CN'))
-      for (const { module, rule } of rules) {
+      for (const { module, rule, custom } of rules) {
         if (new RegExp(rule.reg).test(this.getButtonCommand(e))) {
           module.e = e
-          const button = await module[rule.fnc](e)
+          if (custom?.scope === 'group' && !e.group_id) continue
+          if (custom?.scope === 'private' && e.group_id) continue
+          // 沿用原来的条件时，动态插件仍可返回 false 并让后续规则接管。
+          const original = !custom || custom.scope === 'original' ? await module[rule.fnc](e) : true
+          const button = original && custom ? { type:'button', data:custom.rows, small:custom.small } : original
           if (button) {
             const small = getSmallSetting(button) ?? getSmallSetting(rule) ?? getSmallSetting(module.plugin)
             const items = Array.isArray(button) ? button : [button]
@@ -2512,6 +2536,8 @@ export default class adapterQQBot {
         const result = this.imageMaterials ? await this.imageMaterials.send(prepared.message, send)
           : { response: await send(prepared.message), message: prepared.message }
         const { response } = result
+        const streamId = payload.stream_msg_id || response?.data?.id
+        if (streamId && response?.data) this.notifySent('user', userOpenid, streamId, result.message, true)
         if (response?.data?.id) this.imageMaterials?.touch(result.message)
         if (!counted && response?.data?.id) {
           counted = true
@@ -3201,11 +3227,11 @@ export default class adapterQQBot {
           item?.type === 'keyboard' || item?.type === 'button' || QQBotButton.isButton(item)
         )
         const isProfilePanel = /^#面板(?:\s*\d{9,10})?$/.test(String(data.msg || ''))
-        if ((!hasExplicitButtons || isProfilePanel) && await this.hasAutoButtonContent(replyMsg)) {
-          const buttons = await this.getReplyAutoButtons(data)
+        if (await this.hasAutoButtonContent(replyMsg)) {
+          const buttons = await this.getReplyAutoButtons(data, hasExplicitButtons && !isProfilePanel)
           if (buttons?.length) {
-            const content = isProfilePanel
-              ? common.array(replyMsg).filter(item => item?.type !== 'keyboard' && item?.type !== 'button')
+            const content = hasExplicitButtons || isProfilePanel
+              ? common.array(replyMsg).filter(item => item?.type !== 'keyboard' && item?.type !== 'button' && !QQBotButton.isButton(item))
               : common.array(replyMsg)
             replyMsg = [...content, ...buttons]
           }
@@ -3236,8 +3262,8 @@ export default class adapterQQBot {
     data.sendMsg = data.reply
     // 回调也可能执行调用 e.markdown() 的插件；沿用互动 ID 的被动回复上下文。
     data.markdown = async (content, options = {}) => await withImageScope(async () => {
-      if (!options.buttons && !options.button && await this.hasAutoButtonContent(content)) {
-        const buttons = await this.getReplyAutoButtons(data)
+      if (await this.hasAutoButtonContent(content)) {
+        const buttons = await this.getReplyAutoButtons(data, !!(options.buttons || options.button))
         if (buttons?.length) options = { ...options, buttons }
       }
       return data.reply(await this.makeMarkdownMessage(data, content, options))

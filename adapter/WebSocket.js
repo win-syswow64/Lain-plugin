@@ -1,3 +1,5 @@
+import { acceptsReverse } from '../lib/webui/settings.js'
+import { detach } from '../lib/webui/runtime.js'
 import express from 'express'
 import fs from 'fs'
 import { createServer } from 'http'
@@ -20,8 +22,17 @@ class WebSocket {
     }
   }
 
+  applyFlags (flags) {
+    this.flags = flags
+    for (const [route, server] of Object.entries(this.path)) {
+      if (flags[route.slice(1)] !== false) continue
+      for (const ws of server.clients) ws.close(1000, 'Adapter disabled')
+    }
+  }
+
   /** run! */
   start () {
+    this.flags = {}
     this.server()
   }
 
@@ -75,12 +86,19 @@ class WebSocket {
     /** 将WebSocket服务器实例与HTTP服务器关联 */
     this.Server.on('upgrade', (request, socket, head) => {
       const pathname = request.url
-      if (!this.path[pathname]) {
+      if (!Object.hasOwn(this.path, pathname) || this.flags[pathname.slice(1)] === false) {
         logger.error(`未知连接，已拒绝连接：${request.url}`)
         return socket.destroy()
       }
 
+      if (!acceptsReverse(pathname.slice(1), request.headers['x-self-id'])) return socket.destroy()
       this.path[pathname].handleUpgrade(request, socket, head, (socket) => {
+        socket.once('close', () => {
+          for (const id of [...Bot.adapter]) {
+            const owner = Bot[id]
+            if (owner?.ws === socket) detach(Bot, id, owner)
+          }
+        })
         this.path[pathname].emit('connection', socket, request)
       })
     })
@@ -102,6 +120,7 @@ class WebSocket {
     logger.info('Lain-plugin', `HTTP服务器：${logger.blue(`http://localhost:${this.port}`)}`)
     /** 转为数组对象，循环打印 */
     Object.entries(this.path).forEach(([key, value]) => {
+      if (this.flags[key.slice(1)] === false) return
       logger.info('Lain-plugin', `本地 ${key.replace('/', '')} 连接地址：${logger.blue(`ws://localhost:${this.port}${key}`)}`)
     })
   }

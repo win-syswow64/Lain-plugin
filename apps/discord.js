@@ -1,7 +1,6 @@
 import fs from "fs";
 import path from "path";
 import YAML from "yaml";
-import Discord from "../adapter/Discord/index.js";
 import common from "../lib/common/common.js";
 
 const discordCfgPath = path.join(process.cwd(), "plugins", "Lain-plugin", "config", "config", "Discord.yaml");
@@ -70,8 +69,7 @@ export class discordCfg extends plugin {
         await fs.writeFileSync(discordCfgPath, YAML.stringify(cfg), "utf8");
         e.reply(`Discord设置成功, 正在尝试重新连接Discord`);
 
-        const discord = new Discord();
-        if (!cfg.autoConnect) { await discord.connect(token); }
+        await Bot.lain.connections.setManual('Discord', token)
     }
 
     // 开启/关闭Discord自动连接
@@ -109,18 +107,16 @@ export class discordCfg extends plugin {
         const num = parseInt(/^#dc(\d+)?上线$/.exec(e.raw_message)[1]);
 
         if (!data.bot || data.bot.length === 0) { e.reply("Discord账号未初始化, 请先使用 '#dc设置'+token 初始化账号"); return false; }
-        else if (num === undefined || num === NaN) {
+        else if (Number.isNaN(num)) {
             for (const item of data.bot) {
-                const dcInstance = new Discord();
-                if (!data.autoConnect) { await dcInstance.connect(item.token); }
+                await Bot.lain.connections.setManual('Discord', item.token)
                 common.sleep( 5 * 1000 );
             }
             e.reply("所有Discord账号已全部上线");
         }
         else if (num <= 0 || num > data.bot.length) { e.reply("序号错误"); return false; }
         else {
-            const dcInstance = new Discord();
-            if (!data.autoConnect) { await dcInstance.connect(data.bot[num - 1].token); }
+            await Bot.lain.connections.setManual('Discord', data.bot[num - 1].token)
             e.reply(`第${num}个Discord账号 ${data.bot[num - 1].name} 已上线`);
         }
     }
@@ -132,7 +128,7 @@ export class discordCfg extends plugin {
         const num = parseInt(/^#dc(\d+)?下线$/.exec(e.raw_message)[1]);
         const dcList = Array.from(Bot?.adapter).filter(item => { return item.toString().startsWith('dc_') }) || [];
 
-        if (num === undefined || num === NaN) {
+        if (Number.isNaN(num)) {
             if (dcList.length === 0) { e.reply("目前没有Discord账号在线"); return false; }
             else { dcList.forEach(item => Bot[item].stop()); e.reply("Discord已全部下线"); }
         }

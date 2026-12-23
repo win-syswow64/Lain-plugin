@@ -70,3 +70,6 @@ QQBot.js
 
 /icqq/lib.zip
 /icqq/
+# Local WebUI credentials, adapter settings and generated extension
+/config/config/
+/plugins/webui/

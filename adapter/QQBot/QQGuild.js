@@ -9,7 +9,7 @@ import { getMessagePolicy, getMessageVariants, getSmallSetting } from './Message
 
 export default class adapterQQGuild {
   /** 传入基本配置 */
-  constructor(sdk) {
+  constructor(sdk, manual = false) {
     /** sdk */
     this.sdk = sdk
     /** 基本配置 */
@@ -17,7 +17,7 @@ export default class adapterQQGuild {
     /** 开发者id */
     this.id = `qg_${this.config.appid}`
     /** 监听事件 */
-    this.StartBot()
+    if (!manual) this.StartBot()
   }
 
   async StartBot() {
@@ -71,6 +71,7 @@ export default class adapterQQGuild {
       username = 'QQGuild'
     }
 
+    if (this.sdk.lainStopped) return
     Bot[this.id] = {
       sdk: this.sdk,
       config: this.config,

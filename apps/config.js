@@ -64,10 +64,6 @@ export class adapter extends plugin {
 
     const msg = this.e.msg.replace(/^#QQ(群|Bot|频道)?设置/i, '').trim().replace(/：/g, ':').split(':')
     const cfg = new YAML(lain._pathCfg + '/token.yaml')
-    const QQSDK = (await import('../adapter/QQBot/QQSDK.js')).default
-    const QQBot = (await import('../adapter/QQBot/index.js')).default
-    const QQGuild = (await import('../adapter/QQBot/QQGuild.js')).default
-
     /** 最低要求 */
     if (msg.length < 4) return await this.reply('格式错误', true, { at: true })
     /** AppID 为数字且长度并非固定 9 位，兼容现有 10 位及后续长度。 */
@@ -76,7 +72,8 @@ export class adapter extends plugin {
     /** 看下是否配置已存在 */
     if (cfg.value('token', msg[2])) {
       cfg.delVal('token', msg[2])
-      return await this.reply('删除成功~请重启 Miao-Yunzai 生效~', true, { at: true })
+      await Bot.lain.connections.reload()
+      return await this.reply('配置已删除，连接已关闭', true, { at: true })
     } else {
       /** 不存在加一下配置 */
       config.sandbox = msg[0] == 1
@@ -100,38 +97,8 @@ export class adapter extends plugin {
       cfg.addVal('token', { [config.appid]: config }, 'object')
     }
 
-    try {
-      await this.reply('正在建立连接，请稍等~', true, { at: true })
-      const SDK = new QQSDK(config)
-      await SDK.start()
-      switch (config.model) {
-        case 0:
-          /** 同时接群和频道 */
-          try {
-            const QQB = new QQBot(SDK.sdk, true)
-            await this.reply(await QQB.StartBot())
-            await common.sleep(5000)
-            return await this.reply(await new QQGuild(SDK.sdk, true).StartBot())
-          } catch {
-            return await this.reply('连接失败，请查看控制台日志')
-          }
-        case 1:
-          /** 开始连接QQ频道Bot */
-          return await this.reply(await new QQGuild(SDK.sdk, true).StartBot())
-        case 2:
-          try {
-            const bot = new QQBot(SDK.sdk, true)
-            return await this.reply(await bot.StartBot())
-          } catch {
-            return await this.reply('连接失败，请查看控制台日志')
-          }
-        default:
-      }
-    } catch (error) {
-      /** 异常处理 */
-      return this.reply(error?.message || error)
-    }
-    return await this.reply('格式错误', true, { at: true })
+    await Bot.lain.connections.reload()
+    return this.reply('已保存配置，启用的适配器将自动连接', true, { at: true })
   }
 
   /** QQ群、频道Bot账号列表 */

@@ -52,10 +52,18 @@ export default class MilkyAdapter {
         const wsUrl = cleanHost.includes(":")
           ? `${wsProtocol}://${cleanHost}${prefix}/event${this.config.access_token ? `?access_token=${this.config.access_token}` : ""}`
           : `${wsProtocol}://${cleanHost}:${port}${prefix}/event${this.config.access_token ? `?access_token=${this.config.access_token}` : ""}`
-        setTimeout(() => this.connectWs(apiBaseUrl, wsUrl), 12000)
+        this.connectWs(apiBaseUrl, wsUrl)
       } else if (connection === "webhook") {
-        setTimeout(() => this.setupWebhook(apiBaseUrl), 12000)
+        this.setupWebhook(apiBaseUrl)
       }
+    }
+
+    stop() {
+      this.stopped = true
+      clearTimeout(this.retry)
+      clearInterval(this.heartbeat)
+      this.ws?.close()
+      if (this.route) this.route.active = null
     }
 
     connectWs(apiBaseUrl, wsUrl) {
@@ -63,14 +71,16 @@ export default class MilkyAdapter {
       const reconnectInterval = (this.config.ws?.reconnect_interval || 10) * 1000
 
       const connect = () => {
-        const ws = new WebSocket(wsUrl)
+        if (this.stopped) return
+        const ws = this.ws = new WebSocket(wsUrl)
         let heartbeat = null
 
         ws.on("open", () => {
-          logMilky("debug", `WebSocket 已连接: ${wsUrl}`, "Milky")
+          if (this.stopped) return
+          logMilky("debug", "WebSocket 已连接", "Milky")
           this.onConnect(ws, apiBaseUrl)
 
-          heartbeat = setInterval(() => {
+          heartbeat = this.heartbeat = setInterval(() => {
             if (ws.readyState === WebSocket.OPEN) {
               try {
                 ws.ping()
@@ -82,6 +92,7 @@ export default class MilkyAdapter {
         })
 
         ws.on("message", data => {
+          if (this.stopped) return
           try {
             const payload = JSON.parse(data)
             this.handleEvent(payload, ws, apiBaseUrl)
@@ -92,8 +103,9 @@ export default class MilkyAdapter {
 
         ws.on("close", () => {
           if (heartbeat) clearInterval(heartbeat)
+          if (this.stopped) return
           logMilky("warn", `WebSocket 已断开，${reconnectInterval / 1000}秒后重连...`, "Milky")
-          setTimeout(connect, reconnectInterval)
+          this.retry = setTimeout(connect, reconnectInterval)
         })
 
         ws.on("error", err => {
@@ -107,9 +119,13 @@ export default class MilkyAdapter {
     setupWebhook(apiBaseUrl) {
       const path = this.config.webhook?.path || "/milky"
 
-      Bot.express.post(path, (req, res) => {
+      const routes = Bot.express.lainMilkyRoutes ??= new Map()
+      const route = this.route = routes.get(path) || {}
+      route.active = body => this.handleEvent(body, null, apiBaseUrl)
+      if (!routes.has(path)) Bot.express.post(path, (req, res) => {
+        if (!route.active) return res.sendStatus(404)
         try {
-          this.handleEvent(req.body, null, apiBaseUrl)
+          route.active(req.body)
           res.sendStatus(200)
         } catch (err) {
           logMilky("error", `Webhook 处理失败: ${err.message}`, "Milky")
@@ -117,6 +133,7 @@ export default class MilkyAdapter {
         }
       })
 
+      routes.set(path, route)
       logMilky("mark", `Webhook 已设置在路径: ${path}`, "Milky")
       this.onConnect(null, apiBaseUrl)
     }
@@ -126,6 +143,7 @@ export default class MilkyAdapter {
 
       try {
         const loginInfo = await this.callApi(apiBaseUrl, this.config.access_token, "get_login_info")
+        if (this.stopped) return
         if (loginInfo.retcode !== 0 || !loginInfo.data) {
           logMilky(
             "error",

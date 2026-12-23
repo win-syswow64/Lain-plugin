@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Lain · 控制台</title>
+    <link rel="stylesheet" href="/ui.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <form id="login" class="panel">
+      <div class="mark">L</div>
+      <h1>Lain 控制台</h1>
+      <p>请输入本机管理密钥</p>
+      <input
+        type="password"
+        required
+        placeholder="WebUI 密钥"
+        autocomplete="current-password"
+        aria-label="管理密钥"
+      /><button class="primary">登录</button>
+      <p>密钥保存在插件目录下的 <code>config/config/webui.key</code></p>
+    </form>
+    <div id="shell" hidden>
+      <aside>
+        <div class="brand">
+          <div class="mark">L</div>
+          <div>Lain <small>WebUI</small></div>
+          <button class="fold" data-act="fold" aria-label="折叠侧栏"></button>
+        </div>
+        <nav></nav>
+        <footer></footer>
+      </aside>
+      <main>
+        <header>
+          <div>
+            <h1></h1>
+          </div>
+          <div class="actions">
+            <button data-act="reload">重载连接</button><button data-act="refresh">刷新</button
+            ><button data-act="logout" class="mobile">退出</button>
+          </div>
+        </header>
+        <div id="pending" hidden></div>
+        <section id="page"></section>
+      </main>
+    </div>
+    <dialog>
+      <div class="line">
+        <h2></h2>
+        <button data-act="close" aria-label="关闭">×</button>
+      </div>
+      <div id="body"></div>
+      <div id="error" role="alert"></div>
+    </dialog>
+    <div id="toast" role="status" hidden></div>
+  </body>
+</html>

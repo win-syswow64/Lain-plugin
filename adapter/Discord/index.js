@@ -100,7 +100,9 @@ export default class Discord {
     async connect(token) {
         this.bot = new Client({ intents: botIntents, partials: [Partials.Channel] });
         await this.bot.login(token);
+        if (this.stopped) return
         if (!this.bot.isReady()) await new Promise(resolve => this.bot.once("ready", resolve));
+        if (this.stopped) return
         const botInfo = {
             id: this.bot.user.id,
             name: this.bot.user.username,
@@ -115,7 +117,7 @@ export default class Discord {
             ...this.bot,
             adapter: this.adapter,
             sdk: this.bot,
-            stop: () => this.stop(this.id),
+            stop: () => this.offline ? this.offline() : this.stop(this.id),
             bkn: 0,
             uin: this.id,
             tiny_id: this.id,
@@ -187,6 +189,7 @@ export default class Discord {
         // 加载各种资源(如果需要的话...)
         const startTime = Date.now();
         await this.loadAllResources(this.id);
+        if (this.stopped) return;
         const endTime = Date.now();
 
         // 更新配置文件中的bot信息

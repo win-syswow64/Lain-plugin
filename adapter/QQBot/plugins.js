@@ -1,3 +1,4 @@
+import { installedButtons } from '../../lib/webui/installed.js'
 import fs from 'fs'
 import { fileURLToPath, pathToFileURL } from 'url'
 import path from 'path'
@@ -12,6 +13,7 @@ class Button {
   constructor () {
     this.plugin = pluginRoot + '/plugins'
     this.botModules = []
+    this.inactive = new Map()
     this.buttonWatcher = null
     this.buttonParentWatcher = null
     this.buttonReloading = new Map()
@@ -22,11 +24,13 @@ class Button {
   async loadModule (filePath) {
     filePath = filePath.replace(/\\/g, '/')
     try {
+      this.inactive.set(filePath, '模块未加载或格式无效')
       const absPath = path.resolve(pluginRoot, filePath)
       // 含静态 import 的扩展必须先检查依赖，否则缺插件时 import 已经报错。
       const header = fs.readFileSync(absPath, 'utf8').slice(0, 2048)
       const required = header.match(/^\/\/ @requiredPlugin ([\w-]+)$/m)?.[1]
       if (required && !this.isPluginInstalled(required)) {
+        this.inactive.set(filePath, '缺少依赖 '+required)
         logger.debug(`按钮模块 ${filePath} 依赖的插件未安装，跳过加载：${required}`)
         return
       }
@@ -54,10 +58,12 @@ class Button {
         : []
       const missingPlugins = requiredPlugins.filter(pluginName => !this.isPluginInstalled(pluginName))
       if (missingPlugins.length) {
+        this.inactive.set(filePath, '缺少依赖 '+missingPlugins.join('、'))
         logger.debug(`按钮模块 ${filePath} 依赖的插件未安装，跳过加载：${missingPlugins.join(', ')}`)
         return
       }
       instance.plugin._path = filePath
+      this.inactive.delete(filePath)
       this.botModules.push(instance)
       /** 排序 */
       this.botModules.sort((a, b) => a.plugin.priority - b.plugin.priority)
@@ -83,6 +89,7 @@ class Button {
 
   /** 卸载指定文件路径的模块 */
   unloadModule (filePath) {
+    this.inactive.delete(filePath)
     const index = this.botModules.findIndex(module => module.plugin._path === filePath)
     if (index !== -1) this.botModules.splice(index, 1)
     /** 排序 */
@@ -115,6 +122,13 @@ class Button {
   async initialize () {
     try {
       ensureButtonRepository(pluginRoot)
+      // 首次保存用原子重命名创建文件，监听不存在的文件会错过首次 add。
+      const webDir = path.join(this.plugin, 'webui')
+      if (process.env.LAIN_WEBUI !== '0') {
+        try { fs.mkdirSync(webDir, { recursive: true }) } catch (err) {
+          logger.error('[Lain] WebUI 按钮目录创建失败', err.code)
+        }
+      }
       const filesList = []
       /** 遍历插件目录 */
       const List = fs.readdirSync(this.plugin)
@@ -129,7 +143,13 @@ class Button {
       /** 热更新 */
       filesList.map(folder => {
         let state = true
-        const watcher = chokidar.watch(folder, { ignored: /[\/\\]\./, persistent: true })
+        const web = path.dirname(folder) === webDir
+        const watcher = chokidar.watch(web ? webDir : folder, {
+          ignored: web ? file => !this.samePath(file, webDir) && !this.samePath(file, folder) : /[\/\\]\./,
+          depth: web ? 0 : undefined,
+          awaitWriteFinish: web ? { stabilityThreshold: 120, pollInterval: 25 } : false,
+          persistent: true
+        })
         watcher
           .on('add', async filePath => {
             await this.handleFileChange(filePath, 'add', state)
@@ -279,4 +299,6 @@ class Button {
 }
 
 const plugin = new Button()
+export const installed = installedButtons(plugin.botModules, pluginRoot, undefined, plugin.inactive)
+Object.defineProperty(plugin.botModules, 'customizations', {value:installed})
 export default plugin.botModules

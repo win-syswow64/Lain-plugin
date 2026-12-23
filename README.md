@@ -4,6 +4,10 @@ Lain-plugin 是为 [Miao-Yunzai](https://github.com/yoimiya-kokomi/Miao-Yunzai) 
 
 插件开发者可查阅 [icqq 接口映射与验证](./docs/icqq.md)，了解账号路由、事件和协议限制。
 
+## WebUI
+
+启动 Miao-Yunzai 后打开 [本机控制台](http://127.0.0.1:2956/)，使用插件目录下的 `config/config/webui.key` 登录。支持热加载账号与适配器、切换 WebQQ 会话、查看命令正则，以及编辑已安装的按钮和全局默认布局。首次升级请在插件目录安装新增依赖 acorn，再重启一次 Miao-Yunzai。详见 [WebUI 使用说明](./docs/WebUI.md)。
+
 ## 安装
 
 在 `Miao-Yunzai` 根目录执行：

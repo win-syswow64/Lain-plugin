@@ -55,13 +55,14 @@ export default async function stdin () {
     output: process.stdout
   })
 
+  Bot[uin].stop = () => rl.close()
   rl.on('SIGINT', () => { rl.close(); process.exit() })
   
   function getInput() {
     rl.question('', async (input) => {
         common.info(uin, `系统信息：${input}`)
         await pluginsLoader.deal(prepareEvent(msg(input.trim()), 'message'))
-        getInput()
+        if (!rl.closed) getInput()
     })
 }
 getInput()

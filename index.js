@@ -29,4 +29,15 @@ for (let i in files) {
   }
 }
 
+if (process.env.LAIN_WEBUI !== '0') {
+  try {
+    const { startWebUI } = await import('./lib/webui/server.js')
+    const { default: loader } = await import('../../lib/plugins/loader.js')
+    const { installed } = await import('./adapter/QQBot/plugins.js')
+    startWebUI(Bot, loader, {installed,connections:Bot.lain.connections})
+  } catch (err) {
+    logger.error('[Lain] WebUI 启动失败', err.code || err.message)
+  }
+}
+
 export { apps }

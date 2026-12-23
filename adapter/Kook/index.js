@@ -49,11 +49,12 @@ export default class Kook {
     // 连接KOOK
     async connect(token) {
         this.bot = new Kasumi({ type: "websocket", token: token });
-        await new Promise((resolve) => {
+        await new Promise((resolve, reject) => {
             this.bot.once("connect.*", resolve);
-            this.bot.connect();
+            this.bot.connect().then(() => { if (this.stopped) this.dispose() }).catch(reject);
         });
 
+        if (this.stopped) return
         if (!this.bot.me?.userId) {
             return `KOOK连接失败`;
         }
@@ -65,7 +66,7 @@ export default class Kook {
         Bot[this.id] = {
             ...this.bot,
             sdk: this.bot,
-            stop: () => this.stop(this.id),
+            stop: () => this.offline ? this.offline() : this.stop(this.id),
             bkn: 0,
             adapter: this.adapter,
             uin: this.id,
@@ -108,6 +109,7 @@ export default class Kook {
 
         const startTime = Date.now();
         await this.loadAllResources(this.id);
+        if (this.stopped) return;
         const endTime = Date.now();
 
         // 更新配置文件中的bot信息
@@ -1601,6 +1603,27 @@ export default class Kook {
     }
 
     // 关🐔
+    dispose() {
+        this.stopped = true
+        const client = this.bot
+        if (!client) return
+        client.removeAllListeners()
+        client.connect = async () => {}
+        const ws = client.websocket
+        if (!ws) return
+        // Kasumi ships multiple transports and no unified disconnect API.
+        ws.reconnectWebSocket = ws.connectWebSocket = ws.nextStage = ws.retry = ws.transition = () => {}
+        ws.clearTimeouts?.()
+        clearInterval(ws.__interval)
+        clearInterval(ws.heartbeatInterval)
+        clearTimeout(ws.heartbeatTimeout)
+        clearTimeout(ws.helloTimeout)
+        const socket = ws.socket || ws.Socket || ws.ws
+        socket?.removeAllListeners()
+        socket?.on('error', () => {})
+        socket?.close()
+    }
+
     async stop(id) {
         // 下线
         const { res, error } = await Bot[id].API.user.offline();

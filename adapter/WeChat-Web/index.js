@@ -9,7 +9,7 @@ export default class StartWeChat4u {
   constructor (id, config) {
     this.id = id
     this.config = config
-    this.login()
+    this.ready = this.login()
   }
 
   async login () {
@@ -21,6 +21,7 @@ export default class StartWeChat4u {
       return '未安装 WeChat4u 依赖，请执行pnpm i'
     }
 
+    if (this.stopped) return
     if (this.config) {
       this.bot = new WeChat4u(JSON.parse(fs.readFileSync(`./plugins/Lain-plugin/config/${this.config}`)))
       this.bot.restart()
@@ -54,7 +55,7 @@ export default class StartWeChat4u {
       Bot[this.id] = {
         ...this.bot,
         sdk: this.bot,
-        stop: this.stop,
+        stop: () => this.stop(),
         bkn: 0,
         adapter: 'WeXin',
         uin: this.id,
@@ -80,6 +81,7 @@ export default class StartWeChat4u {
         MsgTotal: async (type) => await common.MsgTotal(this.id, 'WeXin', type, true)
       }
       installClient(Bot[this.id])
+      Object.defineProperty(Bot[this.id], 'lainWeChat', {value:this})
       /** 保存id到adapter */
       if (!Bot.adapter.includes(String(this.id))) Bot.adapter.push(String(this.id))
     })

@@ -1,7 +1,6 @@
 import fs from 'fs'
 import path from 'path'
 import YAML from 'yaml'
-import Milky from '../adapter/Milky/index.js'
 
 const milkyCfgPath = path.join(process.cwd(), 'plugins', 'Lain-plugin', 'config', 'config', 'Config-Milky.yaml')
 const milkyDefPath = path.join(process.cwd(), 'plugins', 'Lain-plugin', 'config', 'defSet', 'Config-Milky.yaml')
@@ -68,14 +67,15 @@ export class milkyCfg extends plugin {
 
     this.writeCfg(cfg)
     this.reply('Milky配置已保存，正在尝试连接...', true)
-    await new Milky(cfg)
+    await Bot.lain.connections.reload(true)
   }
 
-  enable () {
+  async enable () {
     const cfg = this.readCfg()
     cfg.enable = /开启|启用/i.test(this.e.msg)
     this.writeCfg(cfg)
-    return this.reply(`Milky已${cfg.enable ? '开启' : '关闭'}，重启后生效`, true)
+    await Bot.lain.connections.reload()
+    return this.reply(`Milky已${cfg.enable ? '开启' : '关闭'}`, true)
   }
 
   async online () {
@@ -83,7 +83,7 @@ export class milkyCfg extends plugin {
     cfg.enable = true
     this.writeCfg(cfg)
     this.reply('正在连接Milky...', true)
-    await new Milky(cfg)
+    await Bot.lain.connections.reload(true)
   }
 
   status () {
