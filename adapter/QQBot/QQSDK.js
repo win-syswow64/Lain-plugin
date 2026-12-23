@@ -1,3 +1,4 @@
+import { parseInteraction, unixTime } from './Official.js'
 import { registerGroupEvents } from './GroupUpdates.js'
 import { Bot as QQBot } from 'qq-group-bot'
 import EventIndex from 'qq-group-bot/lib/event/index.js'
@@ -44,8 +45,7 @@ export default class QQSDK {
       /** 群聊和单聊事件 */
       this.config.intents.push('GROUP_AND_C2C_EVENT')
       this.config.intents.push('GROUP_MEMBER_EVENT')
-      /** 可选接收群内全量消息；与需要 @ 机器人的默认群事件分开订阅。 */
-      if (this.config.groupAllMsg) this.config.intents.push('GROUP_MESSAGE_CREATE')
+      // 全量和群 @ 使用同一订阅位；由平台的群接收设置决定实际推送范围。
     }
 
     /** 是否启用频道 */
@@ -191,7 +191,7 @@ export default class QQSDK {
 
   /** 获取网关地址。异常会交给 manager.start 的重试逻辑处理。 */
   async getWsUrl () {
-    const { data } = await this.sdk.request.get('/gateway/bot', {
+    const options = {
       headers: {
         Accept: '*/*',
         'Accept-Encoding': 'utf-8',
@@ -200,6 +200,11 @@ export default class QQSDK {
         'User-Agent': 'v1',
         Authorization: ''
       }
+    }
+    // Prefer the existing sharded endpoint. Only fall back on an unavailable route.
+    const { data } = await this.sdk.request.get('/gateway/bot', options).catch(error => {
+      if (error.response?.status !== 404) throw error
+      return this.sdk.request.get('/gateway', options)
     })
     if (!data?.url) throw new Error('获取 WebSocket 网关地址失败：响应中没有 url')
     this.sdk.sessionManager.wsUrl = data.url
@@ -263,8 +268,8 @@ export default class QQSDK {
     if (Constans.Intends.GROUP_AND_C2C_EVENT === undefined) {
       Constans.Intends.GROUP_AND_C2C_EVENT = groupAndC2CIntent
     }
-    // 群全量消息与群 @ 事件是不同的 gateway event / intent。
-    if (Constans.Intends.GROUP_MESSAGE_CREATE === undefined) Constans.Intends.GROUP_MESSAGE_CREATE = 1 << 24
+    // 全量和群 @ 是同一 intent 下的不同事件。
+    if (Constans.Intends.GROUP_MESSAGE_CREATE === undefined) Constans.Intends.GROUP_MESSAGE_CREATE = groupAndC2CIntent
     if (Constans.Intends.GROUP_MEMBER_EVENT === undefined) Constans.Intends.GROUP_MEMBER_EVENT = 1 << 24
 
     // 成员事件与机器人事件使用相同的 ICQQ 通知名，由原始事件名区分对象。
@@ -283,7 +288,7 @@ export default class QQSDK {
           user_id: payload.member_openid,
           operator_id: payload.op_member_openid,
           // 官方事件的 timestamp 已经是秒，旧版 SDK 会再除以 1000。
-          time: Number(payload.timestamp) || Math.floor(Date.now() / 1000)
+          time: unixTime(payload.timestamp)
         }
       })
     }
@@ -292,12 +297,12 @@ export default class QQSDK {
     if (!EventIndex.QQEvent.GROUP_MESSAGE_CREATE) {
       EventIndex.QQEvent.GROUP_MESSAGE_CREATE = 'message.group'
     }
-    // 将交互事件单独发给适配器监听器，保留原始 event_id 用于按钮回调的 C2C 回复。
-    if (EventIndex.QQEvent.INTERACTION_CREATE === 'notice') {
-      EventIndex.QQEvent.INTERACTION_CREATE = 'interaction'
-      const parser = EventIndex.EventParserMap.get('notice')
-      if (parser && !EventIndex.EventParserMap.has('interaction')) EventIndex.EventParserMap.set('interaction', parser)
-    }
+    // 旧 SDK 丢失 type/scene，并在频道分支读取拼写错误的 resoloved。
+    EventIndex.QQEvent.INTERACTION_CREATE = 'interaction'
+    EventIndex.EventParserMap.set('interaction', function (_, payload) {
+      return parseInteraction(payload, this)
+    })
+    EventIndex.QQEvent.SUBSCRIBE_MESSAGE_STATUS = 'notice.subscription'
     /** 用户申请入群；旧版 SDK 尚未包含该事件映射。 */
     if (!EventIndex.QQEvent.GROUP_JOIN_REQUEST) {
       EventIndex.QQEvent.GROUP_JOIN_REQUEST = 'request.group.add'
@@ -310,6 +315,7 @@ export default class QQSDK {
     QQSDK.wrapMessageParser('message.group')
     QQSDK.wrapMessageParser('message.private.friend')
     for (const eventName of [
+      ...Object.values(EventIndex.QQEvent).filter(name => /^notice\.(guild|channel)\./.test(name)),
       'notice.friend.increase',
       'notice.friend.decrease',
       'notice.friend.receive_open',
@@ -328,8 +334,10 @@ export default class QQSDK {
     if (!dispatchEvent || dispatchEvent._lainEventTypeWrapped) return
 
     const wrapped = function (event, wsRes) {
-      if (['GROUP_AT_MESSAGE_CREATE', 'GROUP_MESSAGE_CREATE', 'C2C_MESSAGE_CREATE',
-        'GROUP_ADD_ROBOT', 'GROUP_DEL_ROBOT', 'GROUP_MEMBER_ADD', 'GROUP_MEMBER_REMOVE'].includes(event) && wsRes?.d) {
+      if ((/^(CHANNEL_|GUILD_)/.test(event) || ['GROUP_AT_MESSAGE_CREATE', 'GROUP_MESSAGE_CREATE', 'C2C_MESSAGE_CREATE',
+        'GROUP_ADD_ROBOT', 'GROUP_DEL_ROBOT', 'GROUP_MEMBER_ADD', 'GROUP_MEMBER_REMOVE',
+        'FRIEND_ADD', 'FRIEND_DEL', 'C2C_MSG_RECEIVE', 'C2C_MSG_REJECT', 'SUBSCRIBE_MESSAGE_STATUS',
+        'GROUP_JOIN_REQUEST', 'INTERACTION_CREATE'].includes(event)) && wsRes?.d) {
         wsRes = {
           ...wsRes,
           d: { ...wsRes.d, qqbot_event_type: event }
@@ -349,9 +357,14 @@ export default class QQSDK {
     const wrapped = function (event, payload) {
       const result = parser.apply(this, [event, payload])
       if (result) {
-        for (const key of ['event_id', 'group_openid', 'union_group_openid', 'union_openid', 'username', 'avatar']) {
+        // SDK 将已经为秒的时间戳再次除以 1000，还会丢弃好友来源与授权字段。
+        result.qqbot_payload = payload
+        result.time = unixTime(payload.timestamp ?? result.time)
+        for (const key of ['event_id', 'qqbot_event_type', 'group_openid', 'union_group_openid', 'openid',
+          'author', 'scene', 'scene_param', 'short_code', 'union_openid', 'username', 'avatar']) {
           if (payload?.[key] !== undefined) result[key] = payload[key]
         }
+        result.union_openid ??= payload.author?.union_openid
       }
       return result
     }
@@ -365,7 +378,16 @@ export default class QQSDK {
 
     const wrapped = function (event, payload) {
       payload = payload || {}
-      if (!Array.isArray(payload.mentions)) payload.mentions = []
+      // Message.parse 会删除 payload.mentions。保留官方 is_you 与群成员 OpenID，
+      // 并让旧 SDK 的 <@!id> 解析器也能按 member_openid 查找。
+      const original = payload
+      const mentions = Array.isArray(payload.mentions) ? payload.mentions.filter(Boolean) : []
+      payload = { ...payload, mentions: mentions.map(m => ({ ...m, id: m.id || m.member_openid || m.user_openid })) }
+      if (Array.isArray(payload.attachments)) {
+        payload.attachments = payload.attachments.filter(Boolean).map(file => ({
+          ...file, content_type: file.content_type || 'application/octet-stream', url: file.url || file.voice_wav_url || ''
+        })).filter(file => file.url)
+      }
       const reference = QQSDK.getMessageReference(payload)
       // QQ 群消息的引用信息位于 message_scene.ext 和 msg_elements，旧 SDK
       // 只识别 message_reference，导致引用段与 source 丢失。
@@ -386,7 +408,9 @@ export default class QQSDK {
         result.message = officialMessage
       }
       if (result && Array.isArray(result.message)) {
-        result.message = normalizeMentions(result.message, payload.mentions || [])
+        result.qqbot_payload = original
+        result.mentions = mentions
+        result.message = normalizeMentions(result.message, mentions)
         result.atall = result.message.some(isAtAll)
       }
       if (result && officialRawMessage !== null) {
@@ -414,17 +438,17 @@ export default class QQSDK {
    */
   static getMessageReference (payload = {}) {
     const directId = payload.message_reference?.message_id
-    if (directId) return { messageId: String(directId) }
 
     const ext = Array.isArray(payload.message_scene?.ext) ? payload.message_scene.ext : []
     const prefix = 'ref_msg_idx='
     const msgIdx = ext.find(item => typeof item === 'string' && item.startsWith(prefix))?.slice(prefix.length)
-    if (!msgIdx) return undefined
+    if (!msgIdx) return directId ? { messageId: String(directId) } : undefined
 
     const elements = Array.isArray(payload.msg_elements) ? payload.msg_elements : []
     const element = elements.find(item => item?.msg_idx === msgIdx) ||
-      elements.find(item => Number(item?.message_type) === 103)
-    const messageId = element?.message_id || element?.msg_id || element?.id || element?.msg_idx || msgIdx
+      elements.find(item => Number(item?.message_type) === 103) ||
+      (Number(payload.message_type) === 103 && elements.length === 1 ? elements[0] : undefined)
+    const messageId = directId || element?.message_id || element?.msg_id || element?.id || element?.msg_idx || msgIdx
     if (!messageId) return undefined
 
     return {
@@ -476,7 +500,6 @@ export default class QQSDK {
             nacl.sign.keyPair.fromSeed(Buffer.from(paddedSecret)).secretKey
           )
         ).toString('hex')
-        common.debug('Lain-plugin', 'QQBot WebHook 签名: ' + JSON.stringify({ plain_token, signature }))
         req.res.send({ plain_token, signature })
       }).catch(err => {
         common.error('Lain-plugin', 'WebHook 签名验证加载 tweetnacl 失败: ' + err)

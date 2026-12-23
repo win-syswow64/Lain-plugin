@@ -9,6 +9,7 @@ export default class GroupMembers {
     this.cache = new Map()
     this.pending = new Map()
     this.observed = new Map()
+    this.reads = new Map()
   }
 
   async group (groupId) {
@@ -35,10 +36,13 @@ export default class GroupMembers {
     const convert = QQBotIdMap.isMemberListConvertEnabled(this.adapter.id, groupOpenid)
     const groupKey = QQBotIdMap.normalizeOpenid(groupOpenid, this.adapter.id)
     const group = QQBotIdMap.data.groups[this.adapter.id]?.[groupKey]
-    const binding = QQBotIdMap.data.users[this.adapter.id]?.[QQBotIdMap.normalizeOpenid(id, this.adapter.id)]
+    const candidate = QQBotIdMap.data.users[this.adapter.id]?.[QQBotIdMap.normalizeOpenid(id, this.adapter.id)]
+    const binding = candidate?.groups?.[groupKey] ? candidate : undefined
     const userQQ = binding?.groups?.[groupKey] && QQBotIdMap.normalizeQQ(binding.qq)
     const groupId = convert && QQBotIdMap.normalizeQQ(group?.group_qq)
-    const role = ['admin', 'owner'].includes(user.member_role) ? user.member_role : 'member'
+    const stored = binding?.groups?.[groupKey]
+    const currentRole = user.member_role ?? stored?.role
+    const role = ['admin', 'owner'].includes(currentRole) ? currentRole : 'member'
     const joined = Math.floor(Date.parse(user.joined_at) / 1000)
     return {
       group_id: groupId || this.adapter.formatQQBotId(groupOpenid),
@@ -55,12 +59,16 @@ export default class GroupMembers {
       area: '',
       level: 0,
       role,
+      member_role: currentRole,
+      is_owner: role === 'owner',
+      is_admin: role === 'admin' || role === 'owner',
+      joined_at: user.joined_at,
       title: '',
       title_expire_time: 0,
       join_time: Number.isFinite(joined) ? joined : 0,
       last_sent_time: user.last_sent_time || 0,
       shutup_time: 0,
-      is_robot: user.bot === true,
+      is_robot: (user.bot ?? stored?.is_robot) === true,
       update_time: Math.floor(Date.now() / 1000)
     }
   }
@@ -100,6 +108,8 @@ export default class GroupMembers {
   forget (groupOpenid, memberOpenid) {
     groupOpenid = this.adapter.stripQQBotId(groupOpenid)
     this.cache.delete(groupOpenid)
+    this.pending.delete(groupOpenid)
+    this.reads.delete(groupOpenid)
     const groupKey = QQBotIdMap.normalizeOpenid(groupOpenid, this.adapter.id)
     const binding = QQBotIdMap.data.groups[this.adapter.id]?.[groupKey]
     const selfId = QQBotIdMap.getBoundBotQQ(this.adapter.id) || binding?.qq_self_id
@@ -117,9 +127,25 @@ export default class GroupMembers {
     else for (const key of this.observed.keys()) if (key.startsWith(`${groupOpenid}:`)) this.observed.delete(key)
   }
 
+  async readMemberData (group, suffix, params) {
+    // A removal may arrive while an earlier page or profile request is in flight.
+    const reads = this.reads.get(group) || new Set()
+    this.reads.set(group, reads)
+    const token = {}
+    reads.add(token)
+    try {
+      const result = await this.adapter.sdk.request.get('/v2/groups/' + encodeURIComponent(group) + '/members' + suffix, params)
+      if (this.reads.get(group) !== reads) throw new Error('QQBot 群成员已变更，请重新获取')
+      return result
+    } finally {
+      reads.delete(token)
+      if (!reads.size && this.reads.get(group) === reads) this.reads.delete(group)
+    }
+  }
+
   async page (groupId, { cursor = '' } = {}) {
     const groupOpenid = await this.group(groupId)
-    const { data } = await this.adapter.sdk.request.get(`/v2/groups/${encodeURIComponent(groupOpenid)}/members`, {
+    const { data } = await this.readMemberData(groupOpenid, '', {
       params: cursor ? { cursor: String(cursor) } : {}
     })
     if (!Array.isArray(data?.members)) throw new Error('QQBot 获取群成员列表失败：响应缺少 members')
@@ -143,6 +169,7 @@ export default class GroupMembers {
         if (cursors.has(cursor)) throw new Error('QQBot 群成员列表返回了重复分页游标')
         cursors.add(cursor)
         const data = await this.page(groupOpenid, { cursor })
+        if (this.pending.get(groupOpenid) !== pending) throw new Error('QQBot 群成员已变更，请重新获取')
         members.push(...data.members)
         cursor = String(data.next_cursor || '')
       } while (cursor)
@@ -155,13 +182,13 @@ export default class GroupMembers {
       return result
     })()
     this.pending.set(groupOpenid, pending)
-    try { return await pending } finally { this.pending.delete(groupOpenid) }
+    try { return await pending } finally { if (this.pending.get(groupOpenid) === pending) this.pending.delete(groupOpenid) }
   }
 
   peek (groupId, userId) {
     const groupOpenid = this.adapter.stripQQBotId(QQBotIdMap.resolveGroupOpenid(this.adapter.id, this.adapter.stripQQBotId(groupId)))
     const cached = this.cache.get(groupOpenid)
-    const member = cached?.members.find(member => {
+    const member = cached?.expires > Date.now() && cached.members.find(member => {
       const info = this.normalize(groupOpenid, member)
       return String(info.user_id) === String(userId) || info.member_openid === this.adapter.stripQQBotId(userId)
     })
@@ -186,8 +213,9 @@ export default class GroupMembers {
     const cached = this.cache.get(groupOpenid)
     const member = !noCache && cached?.expires > Date.now() && cached.members.find(item => item.member_openid === memberOpenid)
     if (member) return this.normalize(groupOpenid, member)
-    const { data } = await this.adapter.sdk.request.get(`/v2/groups/${encodeURIComponent(groupOpenid)}/members/${encodeURIComponent(memberOpenid)}`)
-    if (data?.member_openid) this.observe(groupOpenid, data)
+    const { data } = await this.readMemberData(groupOpenid, '/' + encodeURIComponent(memberOpenid))
+    if (data?.member_openid !== memberOpenid) throw new Error('QQBot 返回的群成员 OpenID 不匹配')
+    this.observe(groupOpenid, data)
     const info = this.normalize(groupOpenid, data || {})
     if (cached) {
       const index = cached.members.findIndex(item => item.member_openid === memberOpenid)

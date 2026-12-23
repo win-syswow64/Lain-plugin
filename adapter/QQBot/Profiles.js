@@ -78,10 +78,11 @@ export default class QQBotProfiles {
     const binding = QQBotIdMap.data.groups[this.adapter.id]?.[QQBotIdMap.normalizeOpenid(openid, this.adapter.id)]
     const qq = QQBotIdMap.isGroupEnabled(this.adapter.id, openid) && QQBotIdMap.normalizeQQ(binding?.group_qq)
     const cache = this.adapter.groupBotStateCache
-    const role = () => {
+    const state = () => {
       const entry = cache?.get(openid)
-      return entry?.expires > Date.now() ? entry.value?.member_role : undefined
+      return entry?.expires > Date.now() ? entry.value : undefined
     }
+    const role = () => state()?.member_role
     const owner = QQBotIdMap.data.users[this.adapter.id]?.[QQBotIdMap.normalizeOpenid(value.owner_openid, this.adapter.id)]
     const ownerQQ = qq && owner?.groups?.[QQBotIdMap.normalizeOpenid(openid, this.adapter.id)] && QQBotIdMap.normalizeQQ(owner.qq)
     const self = qq && QQBotIdMap.getBoundBotQQ(this.adapter.id)
@@ -99,9 +100,13 @@ export default class QQBotProfiles {
         if (role() === 'owner') return self || ownerId
         return self && ownerId === self ? 0 : ownerId
       },
+      get bot_state () { return state() },
       get bot_role () { return role() },
+      get admin_permissions () { return state()?.admin_permissions },
+      get allow_proactive_msg () { return state()?.allow_proactive_msg },
+      get recv_msg_setting () { return state()?.recv_msg_setting },
       get admin_flag () { return ['admin', 'owner'].includes(role()) },
-      last_join_time: 0, last_sent_time: 0, shutup_time_whole: 0, shutup_time_me: 0,
+      get last_join_time () { return Math.floor(Date.parse(state()?.joined_at) / 1000) || 0 }, last_sent_time: 0, shutup_time_whole: 0, shutup_time_me: 0,
       update_time: Math.floor(Date.now() / 1000)
     }
   }
@@ -137,7 +142,12 @@ export default class QQBotProfiles {
     const normalized = this.groupInfo(key)
     gl?.set(groupId, { ...gl.get(groupId), ...normalized, group_id: groupId,
       get owner_id () { return normalized.owner_id },
+      get bot_state () { return normalized.bot_state },
       get bot_role () { return normalized.bot_role },
+      get admin_permissions () { return normalized.admin_permissions },
+      get allow_proactive_msg () { return normalized.allow_proactive_msg },
+      get recv_msg_setting () { return normalized.recv_msg_setting },
+      get last_join_time () { return normalized.last_join_time },
       get admin_flag () { return normalized.admin_flag }
     })
     if (typeof normalized.group_id === 'number') {
@@ -176,6 +186,7 @@ export default class QQBotProfiles {
         (group ? typeof data.group_name !== 'string' : typeof data.username !== 'string' || typeof data.allow_proactive_msg !== 'boolean')) {
         throw new Error(`QQBot 获取${group ? '群' : '用户'}基本信息失败：响应字段不完整`)
       }
+      if (group && data.group_openid && data.group_openid !== openid) throw new Error('QQBot 返回的群 OpenID 不匹配')
       if (group) this.observeGroup(openid, data)
       else this.observeUser(openid, data)
       cache.get(openid).expires = Date.now() + (group ? 60000 : 30000)

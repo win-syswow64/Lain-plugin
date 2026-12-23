@@ -425,10 +425,11 @@ test('production QQBot receipts reach WebQQ once without emitting another inboun
       return src.slice(start, src.indexOf('\n  }', start) + 4)
     })
     .join('\n')
-  const Harness = new Function('Bot', 'common', 'logger', 'return class {' + methods + '}')(
+  const Harness = new Function('Bot', 'common', 'logger', 'unixTime', 'return class {' + methods + '}')(
     host,
     { array: (x) => [x] },
-    { debug() {} }
+    { debug() {} },
+    (await import('../adapter/QQBot/Official.js')).unixTime
   )
   const adapter = new Harness()
   adapter.id = '111'

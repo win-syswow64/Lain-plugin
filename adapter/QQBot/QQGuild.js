@@ -1,3 +1,4 @@
+import { unixTime } from './Official.js'
 import { installClient } from '../../lib/icqq/client.js'
 import { emitEvent } from '../../lib/icqq/events.js'
 import MiaoCfg from '../../../../lib/config/config.js'
@@ -36,27 +37,36 @@ export default class adapterQQGuild {
     })
 
     /** 频道/子频道/成员 通知事件 */
-    this.sdk.on('notice.guild.increase', async (data) => {
-      lain.info(this.id, '频道增加: ' + (data.guild_id || ''))
-    })
-    this.sdk.on('notice.guild.decrease', async (data) => {
-      lain.info(this.id, '频道减少: ' + (data.guild_id || ''))
-    })
-    this.sdk.on('notice.guild.update', async (data) => {
-      lain.info(this.id, '频道更新: ' + (data.guild_id || ''))
-    })
-    this.sdk.on('notice.channel.increase', async (data) => {
-      lain.info(this.id, '子频道增加: ' + (data.channel_id || ''))
-    })
-    this.sdk.on('notice.channel.decrease', async (data) => {
-      lain.info(this.id, '子频道减少: ' + (data.channel_id || ''))
-    })
-    this.sdk.on('notice.guild.member.increase', async (data) => {
-      lain.info(this.id, '频道成员增加: ' + (data.user_id || ''))
-    })
-    this.sdk.on('notice.guild.member.decrease', async (data) => {
-      lain.info(this.id, '频道成员减少: ' + (data.user_id || ''))
-    })
+    for (const scene of ['guild', 'channel', 'guild.member']) {
+      for (const action of ['increase', 'decrease', 'update']) {
+        const name = 'notice.' + scene + '.' + action
+        this.sdk.on(name, async data => {
+          const raw = data.qqbot_payload || data
+          const guild = raw.guild_id || data.guild_id || raw.id
+          const channel = scene === 'channel' ? raw.id || data.channel_id : undefined
+          const client = Bot[this.id]
+          if (!client) return
+          for (const key of client.gl.keys()) {
+            if (!key.startsWith('qg_' + guild + '-') || (channel && key !== 'qg_' + guild + '-' + channel)) continue
+            if (scene === 'guild.member') client.gml.get(key)?.delete('qg_' + (raw.user?.id || data.user_id))
+            else {
+              client.gl.delete(key)
+              Bot.gl.delete(key)
+              if (action === 'decrease') client.gml.delete(key)
+            }
+          }
+          const user = raw.user?.id || data.user_id
+          const notice = { ...data, bot: client, self_id: this.id, post_type: 'notice',
+            notice_type: scene.split('.')[0], sub_type: action, guild_id: guild, channel_id: channel,
+            user_id: user ? 'qg_' + user : undefined, time: unixTime(raw.timestamp ?? data.time) }
+          const parts = name.split('.')
+          while (parts.length) {
+            await Bot.emit(parts.join('.'), notice)
+            parts.pop()
+          }
+        })
+      }
+    }
 
     // 有点怪 先简单处理下
     let id, avatar, username
@@ -122,12 +132,13 @@ export default class adapterQQGuild {
     const group_id = `qg_${guild_id}-${channel_id}`
     const user_id = `qg_${userId}`
 
-    const is_owner = member?.roles && (member.roles.includes('4') || false)
-    const is_admin = member?.roles && (member.roles.includes('2') || false)
+    const roles = (member?.roles || []).map(String)
+    const is_owner = roles.includes('4')
+    const is_admin = roles.includes('2') || roles.includes('5')
     const role = is_owner ? 'owner' : (is_admin ? 'admin' : 'member')
-    const group_name = await this.getGroupName(src_guild_id || guild_id, channel_id, friend)
+    const group_name = await this.getGroupName(src_guild_id || guild_id, channel_id, friend).catch(() => String(src_guild_id || guild_id))
 
-    Bot[this.id].fl.set(user_id, { user_id, nickname, avatar, guild_id: src_guild_id || guild_id })
+    if (friend) Bot[this.id].fl.set(user_id, { user_id, nickname, avatar, guild_id: src_guild_id || guild_id })
     data.data = e
     data.uin = this.id // ???鬼知道哪来的这玩意，icqq都没有...
     data.adapter = 'QQGuild'
@@ -135,7 +146,7 @@ export default class adapterQQGuild {
     data.group_id = group_id
     data.sub_type = friend ? 'friend' : 'normal'
     data.message_type = friend ? 'private' : 'group'
-    data.time = data.timestamp
+    data.time = unixTime(data.timestamp ?? data.time)
     data.atme = false
     data.atall = false
     data.self_id = this.id
@@ -147,7 +158,8 @@ export default class adapterQQGuild {
       user_id,
       nickname,
       sub_id: 0,
-      card: '',
+      card: member?.nick || '',
+      avatar, roles, join_time: unixTime(member?.joined_at, 0), is_robot: author.bot,
       sex: 'unknown',
       age: 0,
       area: '',
@@ -163,7 +175,7 @@ export default class adapterQQGuild {
     data.replyMarkdown = data.markdown
     data.sendMarkdown = data.markdown
     data.member = {
-      card: '', // 名片
+      card: data.sender.card, // 名片
       client: '', // 客户端对象
       dm: false, // 是否是私聊
       group: { ...this.pickGroup(group_id) },
@@ -179,6 +191,16 @@ export default class adapterQQGuild {
       getAvatarUrl: () => avatar,
       recallMsg: async () => data.group.recallMsg(data.message_id),
       sendMsg: async (msg, quote) => await data.reply(msg, quote)
+    }
+    if (friend) {
+      delete data.group_id
+      delete data.group
+      delete data.member
+      data.friend = this.pickFriend(user_id)
+    } else {
+      const cache = Bot[this.id].gml
+      if (!cache.has(group_id)) cache.set(group_id, new Map())
+      cache.get(group_id).set(user_id, { ...data.sender, group_id })
     }
     let { message, raw_message, log_message, ToString } = await this.getMessage(data.message)
     data.message = message
@@ -203,23 +225,21 @@ export default class adapterQQGuild {
   /** 获取群名称 */
   async getGroupName(guildId, channelId, friend) {
     const group_id = `qg_${guildId}-${channelId}`
-    let group_name = Bot.gl.get(group_id)
+    let group_name = Bot[this.id].gl.get(group_id)
     if (group_name) return group_name.group_name
     const guild = await this.sdk.getGuildInfo(guildId)
     group_name = guild.guild_name
     if (friend) {
       group_name = `来自"${group_name}"频道`
 
-      /** 一个子频道为一个群 */
-      Bot.gl.set(group_id, { group_name })
-      Bot[this.id].gl.set(group_id, { group_name })
+      return group_name
     } else {
       let data = await this.sdk.getChannelInfo(channelId)
       group_name = `${group_name}-${data.channel_name}`
 
       /** 一个子频道为一个群 */
       Bot.gl.set(group_id, { ...data, group_name })
-      Bot[this.id].gl.set(group_id, { ...data, group_name })
+      Bot[this.id].gl.set(group_id, { ...data, group_id, group_name, owner_id: guild.owner_id, icon: guild.icon, is_owner: guild.owner })
     }
 
     return group_name
@@ -228,8 +248,9 @@ export default class adapterQQGuild {
   /** 群对象 */
   pickGroup(groupID) {
     return {
-      is_admin: false,
-      is_owner: false,
+      info: Bot[this.id].gl.get(groupID),
+      is_admin: Bot[this.id].gl.get(groupID)?.is_admin,
+      is_owner: Bot[this.id].gl.get(groupID)?.is_owner,
       recallMsg: async () => Promise.reject(new Error('QQ频道未支持')),
       sendMsg: async (msg) => await this.sendGroupMsg(groupID, msg),
       makeForwardMsg: async (data) => await common.makeForwardMsg(data),
@@ -241,7 +262,7 @@ export default class adapterQQGuild {
       muteMember: async (groupId, userId, time) => Promise.reject(new Error('QQ频道未支持')),
       /** 全体禁言 */
       muteAll: async (type) => Promise.reject(new Error('QQ频道未支持')),
-      getMemberMap: async () => Promise.reject(new Error('QQ频道未支持')),
+      getMemberMap: async () => Bot[this.id].gml.get(groupID) || new Map(),
       /** 退群 */
       quit: async () => Promise.reject(new Error('QQ频道未支持')),
       /** 设置管理 */
@@ -274,8 +295,8 @@ export default class adapterQQGuild {
 
   pickMember(groupID, userID) {
     return {
-      info: { ...Bot[this.id].fl.get(userID), group_id: groupID, user_id: userID },
-      getAvatarUrl: () => Bot[this.id].fl.get(userID)?.avatar || ''
+      info: { ...Bot[this.id].gml.get(groupID)?.get(userID), group_id: groupID, user_id: userID },
+      getAvatarUrl: () => Bot[this.id].gml.get(groupID)?.get(userID)?.avatar || ''
     }
   }
 
@@ -752,14 +773,15 @@ export default class adapterQQGuild {
   async handleInteraction (event) {
     // QQBot 群/C2C 与频道共用 SDK；群和单聊互动应交给 QQBot 适配器。
     const scene = event.notice_type || event.scene
-    if (scene !== 'guild' && !event.guild_id && !event.channel_id) return
+    if (scene ? scene !== 'guild' : !event.guild_id && !event.channel_id) return
+    if (![11, 12].includes(Number(event.data?.type ?? event.type ?? 11))) return
     const btnId = event.data?.resolved?.button_id
     const btnData = event.data?.resolved?.button_data
     // 兼容新旧字段: 新版用 operator_openid / group_member_openid
     const operatorId = event.operator_openid || event.group_member_openid || event.operator_id || event.user_id
 
     if (!operatorId) {
-      try { event.reply(1) } catch {}
+      try { await event.reply(1) } catch {}
       return
     }
 
@@ -773,13 +795,15 @@ export default class adapterQQGuild {
     }
 
     if (!msg) {
-      try { event.reply(1) } catch {}
+      try { await event.reply(1) } catch {}
       return
     }
 
-    try { event.reply(0) } catch {}
+    try { await event.reply(0) } catch {}
 
-    const callbackGroupId = callback?.group_id
+    const callbackGroupId = event.guild_id && event.channel_id
+      ? 'qg_' + event.guild_id + '-' + event.channel_id
+      : callback?.group_id
       ? (String(callback.group_id).startsWith('qg_') ? callback.group_id : 'qg_' + callback.group_id)
       : undefined
 
@@ -792,10 +816,10 @@ export default class adapterQQGuild {
       message_type: callbackGroupId ? 'group' : 'private',
       sub_type: 'callback',
       message_id: event.event_id ? 'event_' + event.event_id : event.id,
-      time: event.timestamp || Date.now() / 1000,
-      user_id: this.id + '-' + operatorId,
+      time: unixTime(event.timestamp ?? event.time),
+      user_id: 'qg_' + operatorId,
       group_id: callbackGroupId,
-      sender: { user_id: this.id + '-' + operatorId },
+      sender: { user_id: 'qg_' + operatorId },
       message: [
         { type: 'text', text: msg },
       ],

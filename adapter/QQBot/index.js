@@ -1,3 +1,4 @@
+import { unixTime, enrichMessage, JoinRequests, management } from './Official.js'
 import { groupEvents, getAnnouncements } from './GroupUpdates.js'
 import { suggestions } from './Suggestions.js'
 import { Sender } from 'qq-group-bot/lib/entries/sender.js'
@@ -50,6 +51,7 @@ export default class adapterQQBot {
     this.config = sdk.config
     /** bot_state 30 QPS；短时间内复用同一群的查询结果。 */
     this.groupBotStateCache = new Map()
+    this.joinRequests = new JoinRequests(this)
 
     /** 监听事件 */
     if (!start) this.StartBot()
@@ -58,6 +60,11 @@ export default class adapterQQBot {
   async StartBot() {
     /** 群消息 */
     this.sdk.on('message.group', async (data) => {
+      if (this.config.groupAllMsg === false && data.qqbot_event_type === 'GROUP_MESSAGE_CREATE') {
+        const probe = { ...data, message: [...(data.message || [])] }
+        this.normalizeIncomingMessage(probe, data.self_id)
+        if (!probe.atme) return
+      }
       if (await this.isDuplicateMessage(data, 'group')) return
       data = await this.message(data, true)
       if (data) {
@@ -92,6 +99,12 @@ export default class adapterQQBot {
       await this.handleInteraction(event)
     })
 
+    this.sdk.on('notice.subscription', async data => {
+      const group = !!data.group_openid
+      if (!group && !data.openid) return
+      await this.handleNotice(group ? 'notice.group.subscription' : 'notice.friend.subscription', data)
+    })
+
     /** 群/好友通知：SDK 仅产生日志，适配器需要转发给 YunZai 和 OneBot */
     for (const event of [
       'notice.group.increase',
@@ -110,9 +123,9 @@ export default class adapterQQBot {
     }
 
     // 有点怪 先简单处理下
-    let id, avatar, username
+    let id, avatar, username, info
     try {
-      const info = await this.sdk.getSelfInfo()
+      info = await this.sdk.getSelfInfo()
       id = info.id
       avatar = info.avatar
       username = info.username
@@ -139,6 +152,10 @@ export default class adapterQQBot {
       adapter: 'QQBot',
       uin: this.id,
       tiny_id: id,
+      info: { ...info, nickname: username, avatar, user_id: this.id },
+      union_openid: info?.union_openid,
+      union_user_account: info?.union_user_account,
+      ...management(this.sdk),
       fl: new Map(),
       gl: new Map(),
       tl: new Map(),
@@ -187,7 +204,11 @@ export default class adapterQQBot {
       setGroupMemberMutes: async (groupId, members) => await this.setGroupMemberMutes(groupId, members),
       getGroupJoinRequests: async (groupId, options) => await this.getGroupJoinRequests(groupId, options),
       approveGroupJoinRequest: async (groupId, memberId, approve, options) => await this.approveGroupJoinRequest(groupId, memberId, approve, options),
-      setGroupAddRequest: async (groupId, memberId, approve, reason, options) => await this.approveGroupJoinRequest(groupId, memberId, approve, { ...options, reject_reason: reason }),
+      setGroupAddRequest: (flag, approve, reason, block, options) => {
+        if (approve === undefined || typeof approve === 'boolean') return this.joinRequests.approve(flag, approve, reason, block)
+        // 旧接口参数依次为群、成员、审批动作、理由、选项。
+        return this.approveGroupJoinRequest(flag, approve, reason, { ...options, reject_reason: block })
+      },
       getJoinApprovalStrategies: async options => await this.getJoinApprovalStrategies(options),
       createJoinApprovalStrategy: async strategy => await this.createJoinApprovalStrategy(strategy),
       updateJoinApprovalStrategy: async (strategyId, strategy) => await this.updateJoinApprovalStrategy(strategyId, strategy),
@@ -213,7 +234,7 @@ export default class adapterQQBot {
   async handleNotice (event, data = {}) {
     const [, scene = '', subType = ''] = String(event).split('.')
     const isGroup = scene === 'group'
-    const rawGroupId = data.group_id || data.group_openid
+    const rawGroupId = data.group_openid || data.group_id
     const stateChange = isGroup && ['proactive_msg_change', 'recv_scope_change', 'admin', 'permission_change'].includes(subType)
     const isRobotChange = stateChange || isGroup && ['increase', 'decrease'].includes(subType) &&
       (['GROUP_ADD_ROBOT', 'GROUP_DEL_ROBOT'].includes(data.qqbot_event_type) ||
@@ -230,7 +251,7 @@ export default class adapterQQBot {
     }
     const userId = isRobotChange ? this.id : this.formatQQBotId(rawUserId)
     const operatorId = this.formatQQBotId(rawOperatorId)
-    const time = Number(data.time || data.timestamp) || Date.now()
+    const time = Number(data.timestamp || data.time) || Date.parse(data.timestamp) || Date.now()
     const notice = {
       ...data,
       raw: data,
@@ -260,7 +281,7 @@ export default class adapterQQBot {
           // 通知仅携带身份，不能将其当作完整的 bot_state 返回。
           if (['admin', 'owner', 'member'].includes(data.member_role)) {
             this.groupBotStateCache.set(this.stripQQBotId(rawGroupId), {
-              value: { member_role: data.member_role }, partial: true, expires: Date.now() + 15000
+              value: { member_role: data.member_role, member_openid: data.member_openid, admin_permissions: data.admin_permissions }, partial: true, expires: Date.now() + 15000
             })
           }
         }
@@ -269,13 +290,14 @@ export default class adapterQQBot {
       if (['increase', 'decrease'].includes(subType)) this.membersAPI.forget(rawGroupId, isRobotChange ? '' : rawUserId)
       if (isRobotChange && subType === 'decrease') {
         Bot[this.id]?.gl.delete(groupId)
+        try { await redis.del(`lain:gl:${this.id}:${groupId}`) } catch {}
         Bot[this.id]?.gml.delete(groupId)
         this.groupBotStateCache?.delete(this.stripQQBotId(rawGroupId))
         this.profilesAPI.groups.delete(this.stripQQBotId(rawGroupId))
       }
       notice.group = this.pickGroup(rawGroupId)
       notice.group.group_id = groupId
-      notice.nickname = data.nickname || ''
+      notice.nickname = data.username || data.nickname || ''
       if (subType === 'decrease') notice.dismiss = false
       if (rawUserId) {
         notice.member = {
@@ -292,10 +314,12 @@ export default class adapterQQBot {
         : msg => notice.group.sendMsg(msg)
       QQBotIdMap.applyQQBotGroupNoticeMapping(notice)
     } else if (!isGroup && userId) {
+      notice.nickname = data.username || data.nickname || Bot[this.id]?.fl?.get(userId)?.nickname || ''
       if (subType === 'decrease') {
         Bot[this.id]?.fl.delete(userId)
+        try { await redis.del(`lain:fl:${this.id}:${userId}`) } catch {}
         this.profilesAPI.users.delete(this.stripQQBotId(rawUserId))
-      } else {
+      } else if (['increase', 'receive_open', 'receive_close'].includes(subType)) {
         const permission = subType === 'receive_open' ? true : subType === 'receive_close' ? false : undefined
         this.profilesAPI.observeUser(rawUserId, { ...data, allow_proactive_msg: permission })
       }
@@ -304,14 +328,15 @@ export default class adapterQQBot {
         messageId: '',
         eventId: canReplyToEvent ? data.event_id || '' : ''
       })
+      QQBotIdMap.applyPrivateNoticeMapping(notice)
       if (data.event_id && canReplyToEvent) {
         notice.reply = async msg => await this.sendFriendMsg(rawUserId, msg, { eventId: data.event_id })
       }
     }
 
     lain.info(this.id, `${isGroup ? '群' : '好友'}通知 ${subType}: ${rawGroupId || rawUserId || ''}`)
-    await Bot.emit(`notice.${scene}`, notice)
     await Bot.emit(event, notice)
+    if (subType) await Bot.emit(`notice.${scene}`, notice)
     await Bot.emit('notice', notice)
   }
 
@@ -327,12 +352,11 @@ export default class adapterQQBot {
       return false
     }
 
-    const applyAt = new Date(data.apply_at || data.timestamp || Date.now())
-    const time = Number.isNaN(applyAt.getTime())
-      ? Math.floor(Date.now() / 1000)
-      : Math.floor(applyAt.getTime() / 1000)
+    const time = unixTime(data.apply_at ?? data.timestamp)
     const verifyInfo = data.verify_info || {}
-    const comment = verifyInfo.verify_message || data.comment || ''
+    const comment = verifyInfo.verify_message || data.comment ||
+      verifyInfo.review_qa_list?.map(qa => [qa.question, qa.answer].filter(Boolean).join('：')).join('；') || ''
+    this.joinRequests.remember(groupOpenid, data)
     this.profilesAPI.observeGroup(groupOpenid, data)
     const request = {
       ...data,
@@ -349,25 +373,25 @@ export default class adapterQQBot {
       user_id: this.formatQQBotId(memberOpenid),
       group_openid: groupOpenid,
       member_openid: memberOpenid,
-      user_openid: memberOpenid,
+      user_openid: data.user_openid || '',
+      nickname: data.username || '',
+      group_name: this.profilesAPI.groupInfo(groupOpenid).group_name,
+      inviter_id: this.formatQQBotId(data.invited_by),
       flag: data.join_request_id,
       join_request_id: data.join_request_id,
       comment,
-      tips: comment,
+      tips: data.risk_tips || comment,
       group: this.pickGroup(groupOpenid),
       member: this.member(groupOpenid, memberOpenid)
     }
-    request.approve = async (approve = true, rejectReason = '', addToMemberBlacklist = false) => {
-      return await this.approveGroupJoinRequest(groupOpenid, memberOpenid, approve, {
-        join_request_id: data.join_request_id,
-        reject_reason: rejectReason,
-        add_to_member_blacklist: addToMemberBlacklist
-      })
+    QQBotIdMap.applyQQBotGroupNoticeMapping(request)
+    if (!data.auto_approved && data.join_request_id) {
+      request.approve = (approve, reason, block) => this.joinRequests.approve(request.flag, approve, reason, block)
     }
 
     lain.info(this.id, `用户申请入群: ${data.username || memberOpenid}(${memberOpenid}) -> ${groupOpenid}`)
-    await Bot.emit('request.group', request)
     await Bot.emit('request.group.add', request)
+    await Bot.emit('request.group', request)
     await Bot.emit('request', request)
     return request
   }
@@ -388,7 +412,9 @@ export default class adapterQQBot {
       this.messageDedup.delete(id)
     }
 
-    const memoryKey = `${type}:${messageId}`
+    const scene = data.group_openid || data.group_id || data.author?.user_openid || ''
+    const idx = data.message_scene?.ext?.find?.(x => typeof x === 'string' && x.startsWith('msg_idx=')) || ''
+    const memoryKey = JSON.stringify([type, scene, messageId, idx])
     if (this.messageDedup.has(memoryKey)) {
       lain.debug(this.id, `[QQBot] 忽略重复 ${type} 消息: ${messageId}`)
       return true
@@ -396,7 +422,7 @@ export default class adapterQQBot {
     this.messageDedup.set(memoryKey, now + GROUP_REPLY_WINDOW_SECONDS * 1000)
 
     try {
-      const key = `lain:qqbot:dedup:${this.id}:${type}:${messageId}`
+      const key = `lain:qqbot:dedup:${this.id}:${memoryKey}`
       const result = await redis.set(key, '1', { NX: true, EX: GROUP_REPLY_WINDOW_SECONDS })
       if (result === null) {
         lain.debug(this.id, `[QQBot] 忽略重复 ${type} 消息: ${messageId}`)
@@ -414,7 +440,7 @@ export default class adapterQQBot {
       const List = await redis.keys(`lain:${type}:${this.id}:*`)
       await Promise.all(List.map(async i => {
         const info = JSON.parse(await redis.get(i))
-        if (!info) return
+        if (!info || (type === 'fl' && info.group_openid)) return
         info.uin = this.id
         const id = type === 'gl' ? info.group_id : info.user_id
         if (id) Bot[this.id][type].set(id, info)
@@ -831,6 +857,8 @@ export default class adapterQQBot {
       `/v2/groups/${encodeURIComponent(groupOpenid)}/join_request_list`,
       { params: { cursor: options.cursor, limit } }
     )
+    if (!Array.isArray(data?.list)) throw new Error('QQBot 入群申请列表缺少 list')
+    for (const item of data.list) this.joinRequests.remember(groupOpenid, item)
     return data
   }
 
@@ -840,7 +868,7 @@ export default class adapterQQBot {
    */
   async approveGroupJoinRequest (groupId, memberId, approve = true, options = {}) {
     const groupOpenid = await this.resolveOpenid(groupId, 'group')
-    const memberOpenid = await this.resolveOpenid(memberId, 'user')
+    const memberOpenid = await this.membersAPI.memberId(groupOpenid, memberId)
     const op = typeof approve === 'string' ? approve : (approve ? 'approve' : 'decline')
     if (!['approve', 'decline'].includes(op)) {
       throw new Error('QQBot 审批入群申请失败：审批动作只能是 approve 或 decline')
@@ -951,7 +979,7 @@ export default class adapterQQBot {
     const prefix = `${this.id}-`
     if (openid.startsWith(prefix)) {
       const unprefixed = openid.slice(prefix.length)
-      if (!/^\d+$/.test(unprefixed)) return unprefixed
+      if (!unprefixed) throw new Error('QQBot OpenID 不能为空')
       openid = unprefixed
     }
 
@@ -992,6 +1020,7 @@ export default class adapterQQBot {
       if (resolved) openid = String(resolved).trim()
     }
 
+    if (type === 'group' && /^\d+$/.test(openid)) throw new Error('QQBot 群号尚未绑定当前应用的群 OpenID')
     if (type === 'private' && /^\d+$/.test(openid)) {
       throw new Error('QQBot 私聊 QQ 号尚未绑定 C2C 用户 OpenID')
     }
@@ -1009,7 +1038,7 @@ export default class adapterQQBot {
 
   async getMessageCacheTarget (type, targetId) {
     try {
-      return await this.resolveOpenid(targetId, type === 'group' ? 'group' : 'user')
+      return await this.resolveOpenid(targetId, type === 'group' ? 'group' : 'private')
     } catch {
       return String(targetId ?? '').trim()
     }
@@ -1057,7 +1086,7 @@ export default class adapterQQBot {
   async cacheIncomingMessage (e, data, isGroup) {
     const msgIdx = this.getMessageSceneIndex(data)
     const messageId = String(data?.message_id || data?.id || e?.message_id || '').trim()
-    if (!msgIdx || !messageId) return
+    if (!messageId) return
 
     const type = isGroup ? 'group' : 'user'
     const rawTargetId = isGroup
@@ -1078,7 +1107,10 @@ export default class adapterQQBot {
       user_id: e.user_id,
       group_id: e.group_id,
       group_openid: data.group_openid || data.group_id || '',
-      user_openid: this.getMessageUserOpenid(data),
+      user_openid: e.user_openid,
+      member_openid: e.member_openid,
+      self_id: this.id,
+      qqbot_message_type: e.qqbot_message_type,
       message_type: isGroup ? 'group' : 'private',
       sender: e.sender
     }
@@ -1086,7 +1118,7 @@ export default class adapterQQBot {
 
     try {
       await Promise.all([
-        redis.set(this.getMessageCacheKey(type, targetId, 'idx', msgIdx), value, { EX: MESSAGE_CACHE_TTL }),
+        msgIdx && redis.set(this.getMessageCacheKey(type, targetId, 'idx', msgIdx), value, { EX: MESSAGE_CACHE_TTL }),
         redis.set(this.getMessageCacheKey(type, targetId, 'id', messageId), value, { EX: MESSAGE_CACHE_TTL }),
         redis.set(`lain:qqbot:message:${this.id}:id:${messageId}`, value, { EX: MESSAGE_CACHE_TTL })
       ])
@@ -1145,7 +1177,7 @@ export default class adapterQQBot {
       message_id: String(id),
       msg_idx: msgIdx,
       seq: String(id),
-      time: Math.floor(new Date(result.timestamp).getTime() / 1000),
+      time: unixTime(result.timestamp),
       message: Array.isArray(message) ? message : [message],
       user_id: this.id,
       group_id: type === 'group' ? target : undefined,
@@ -1407,14 +1439,21 @@ export default class adapterQQBot {
   async message(data, isGroup) {
     QQBotIdMap.logDebug(this.id, 'QQBot转换前data', data)
     let { self_id: tinyId, ...e } = data
+    if (e.author) e.author = { ...e.author }
+    e.sender = { ...e.sender }
     const rawGroupId = e.group_openid || e.group_id
     const rawUserId = e.user_id
     const rawAuthorId = e.author?.id
-    const senderOpenid = this.getMessageUserOpenid(e)
-    const senderMemberOpenid = this.getMessageMemberOpenid(e)
-    const memberRole = this.getMemberRole(e)
+    const senderOpenid = isGroup ? this.getMessageMemberOpenid(e) : this.getMessageUserOpenid(e)
+    const senderMemberOpenid = isGroup ? senderOpenid : ''
+    if (!senderOpenid || (isGroup && !rawGroupId)) return false
+    // 路由和缓存统一使用官方身份，兼容 SDK 只给 author 字段的情况。
+    e.user_id = senderOpenid
+    if (isGroup) e.group_id = rawGroupId
+    let memberRole = this.getMemberRole(e)
     const official = profileFields(e.author)
     const known = isGroup ? this.membersAPI.peek(rawGroupId, senderMemberOpenid) : this.profilesAPI.peekUser(senderOpenid)
+    if (!official.member_role && !e.member?.member_role && !e.sender?.role && known?.role) memberRole = known.role
     const knownNickname = official.username || known?.nickname || known?.username || e.sender?.user_name || e.sender?.nickname || ''
     const nickname = knownNickname || e.user_id || ''
     const card = isGroup ? official.member_nickname ?? known?.card ?? '' : ''
@@ -1423,7 +1462,7 @@ export default class adapterQQBot {
     const rawSender = {
       user_id: rawUserId,
       author_id: rawAuthorId,
-      user_openid: e.author?.user_openid || e.sender?.user_openid || '',
+      user_openid: e.author?.user_openid || (!isGroup && e.sender?.user_openid) || '',
       member_openid: senderMemberOpenid,
       group_openid: e.group_openid || rawGroupId || '',
       union_openid: unionOpenid,
@@ -1438,7 +1477,7 @@ export default class adapterQQBot {
     e.tiny_id = tinyId
     e.qqbot_event_type = e.qqbot_event_type || data.qqbot_event_type || ''
     e.qqbot_event_id = e.event_id || data.event_id || ''
-    e.time = data.timestamp
+    e.time = unixTime(data.qqbot_payload?.timestamp ?? data.timestamp)
     if (isGroup) {
       this.profilesAPI.observeGroup(rawGroupId, e)
       this.membersAPI.observe(rawGroupId, { ...official, member_openid: senderMemberOpenid }, e.time)
@@ -1449,10 +1488,12 @@ export default class adapterQQBot {
     e.self_id = this.id
     e.bot = Bot[this.id]
     e.sendMsg = data.reply
-    e.message = normalizeMentions(this.normalizeIncomingAttachments(Array.isArray(e.message) ? e.message : []), e.mentions || [])
-    e.qqbot_message = e.message.map(i => ({ ...i }))
+    e.message = Array.isArray(e.message) ? e.message : []
+    enrichMessage(e, data.qqbot_payload || data)
+    e.message = normalizeMentions(this.normalizeIncomingAttachments(e.message), e.mentions || [])
     e.raw_message = String(e.raw_message || '').trim()
     this.normalizeIncomingMessage(e, tinyId)
+    e.qqbot_message = e.message.map(i => ({ ...i }))
     if (isGroup && rawGroupId) {
       try {
         const state = await this.getGroupBotState(rawGroupId, { required: false })
@@ -1473,7 +1514,7 @@ export default class adapterQQBot {
     if (Bot[this.id].config.other.Prefix) {
       e.message.some(msg => {
         if (msg.type === 'text') {
-          if (this.isMentionText(msg.text)) return false
+          if (!String(msg.text || '').trim() || this.isMentionText(msg.text)) return false
           const mentionPrefix = String(msg.text || '').match(/^(\s*<@!?[^>]+>\s*)([\s\S]+)$/)
           if (mentionPrefix) {
             msg.text = mentionPrefix[1] + this.hasAlias(mentionPrefix[2], e)
@@ -1496,7 +1537,6 @@ export default class adapterQQBot {
     // 先用 ref_msg_idx 恢复被引用消息的真实 message_id，再缓存当前消息的
     // msg_idx → message_id 映射，供后续引用、撤回和历史消息查询使用。
     await this.hydrateReferenceMessage(e, data, isGroup)
-    await this.cacheIncomingMessage(e, data, isGroup)
 
     /** 获取匹配的按钮行（供自动附加） */
     const getAutoButtons = async replaceOnly => {
@@ -1586,14 +1626,14 @@ export default class adapterQQBot {
     e.user_id = this.formatQQBotId(senderOpenid)
     e.group_id = isGroup ? this.formatQQBotId(rawGroupId) : undefined
     if (e.author?.id) e.author.id = this.formatQQBotId(e.author.id)
-    e.user_openid = senderOpenid
+    e.user_openid = isGroup ? rawSender.user_openid : senderOpenid
     e.member_openid = senderMemberOpenid
     e.group_openid = rawGroupId || ''
     e.union_openid = unionOpenid
     e.raw_sender = rawSender
     if (!e.sender) e.sender = {}
     e.sender.user_id = e.user_id
-    e.sender.user_openid = senderOpenid
+    e.sender.user_openid = e.user_openid
     e.sender.member_openid = senderMemberOpenid
     e.sender.group_openid = rawGroupId
     e.sender.nickname = nickname
@@ -1619,11 +1659,13 @@ export default class adapterQQBot {
       e.member.info.user_id = e.user_id
     }
 
-    /** 缓存好友列表 */
-    Bot[e.self_id].fl.set(e.user_id, { ...Bot[e.self_id].fl.get(e.user_id), ...e.sender, user_id: e.user_id })
-    try {
-      await redis.set(`lain:fl:${e.self_id}:${e.user_id}`, JSON.stringify(Bot[e.self_id].fl.get(e.user_id)))
-    } catch { }
+    // 成员身份只进入群缓存，不能拿群 member_openid 充当可主动私聊的好友。
+    await this.cacheIncomingMessage(e, data, isGroup)
+    if (!isGroup) {
+      const friends = Bot[e.self_id].fl
+      friends.set(e.user_id, { ...friends.get(e.user_id), ...e.sender, user_id: e.user_id })
+      try { await redis.set(`lain:fl:${e.self_id}:${e.user_id}`, JSON.stringify(friends.get(e.user_id))) } catch {}
+    }
 
     /** 保存消息次数 */
     try { common.recvMsg(e.self_id, e.adapter) } catch { }
@@ -1641,8 +1683,9 @@ export default class adapterQQBot {
       const type = String(item.type || '').toLowerCase()
       const url = item.url || item.voice_wav_url
 
+      if (type === 'record') return item
       if (type === 'voice' || type === 'audio') {
-        return { ...item, type: 'record', file: item.voice_wav_url || url, url }
+        return { ...item, type: 'record', file: item.voice_wav_url || url, url, asr: item.asr_refer_text }
       }
       if (type === 'image' || type === 'video') {
         return { ...item, file: item.file || url, url }
@@ -1669,36 +1712,47 @@ export default class adapterQQBot {
       const prefix = `${this.id}-`
       return text.startsWith(prefix) ? text.slice(prefix.length) : text
     }
-    const selfIds = new Set([cleanId(this.id), cleanId(tinyId), cleanId(e.tiny_id)].filter(Boolean))
+    const selfIds = new Set([this.id, tinyId, e.tiny_id, e.bot?.tiny_id].map(cleanId).filter(Boolean))
     const eventType = e.qqbot_event_type || e.data?.qqbot_event_type || ''
-    const isGroupAtEvent = eventType === 'GROUP_AT_MESSAGE_CREATE'
-    const isGroupAllEvent = eventType === 'GROUP_MESSAGE_CREATE'
-    e.qqbot_is_group_at = isGroupAtEvent
-    e.qqbot_is_group_all = isGroupAllEvent
-    const contentMention = String(e.content || '').match(/^<@!?([^>]+)>/)
+    e.qqbot_is_group_at = eventType === 'GROUP_AT_MESSAGE_CREATE'
+    e.qqbot_is_group_all = eventType === 'GROUP_MESSAGE_CREATE'
 
-    const isSelfAt = i => {
-      if (i?.type !== 'at') return false
-      if (isAtAll(i)) return false
-      if (i.is_you || i.is_self) return true
-      return [i.qq, i.id, i.user_id, i.tiny_id, i.member_openid, i.user_openid]
+    // 全量事件中，机器人自己的群 member_openid 与 appid、tiny_id 可能完全不同。
+    // 老版 SDK 还会把布尔值转换成字符串，不能把 'false' 当作真。
+    const yes = flag => flag === true || flag === 'true'
+    const targets = e.mentions || e.data?.mentions || []
+    let mentionedSelf = false
+    for (const target of targets) {
+      if (target?.scope === 'all' || !yes(target?.is_you)) continue
+      mentionedSelf = true
+      for (const value of [target.member_openid, target.user_openid, target.id]) {
+        if (cleanId(value)) selfIds.add(cleanId(value))
+      }
+    }
+    const isSelfAt = item => {
+      if (item?.type !== 'at' || isAtAll(item)) return false
+      if (yes(item.is_you) || yes(item.is_self) || yes(item.data?.is_you)) return true
+      return [item.qq, item.id, item.user_id, item.tiny_id, item.member_openid, item.user_openid,
+        item.data?.qq, item.data?.id, item.data?.user_id, item.data?.member_openid, item.data?.user_openid]
         .some(id => selfIds.has(cleanId(id)))
     }
-    e.atme = message.some(isSelfAt) || isGroupAtEvent || !!(contentMention && selfIds.has(cleanId(contentMention[1])))
-
-    // QQBot 的 @ 事件本身已表达“调用机器人”。去掉消息数组里的机器人
-    // at 段，避免 ICQQ 兼容层把它当作普通目标用户 @；其他用户的 at 保留。
-    if (!e.qqbot_at_normalized) {
-      if (Array.isArray(e.message)) {
-        e.message = e.message.filter(item => {
-          if (item?.type !== 'at') return true
-          return !isSelfAt(item)
-        })
+    // 命令前缀转换前后各执行一次。第二次仍需保留 atme，但不能再次添加目标。
+    e.message = message.filter(item => !isSelfAt(item))
+    const removed = message.length !== e.message.length
+    if (removed) {
+      if (selfIds.has(cleanId(e.at))) delete e.at
+      // @机器人 与下一个 @ 之间的分隔空格不应成为命令前缀。
+      const start = e.message.findIndex(item => item?.type !== 'reply')
+      if (e.message[start]?.type === 'text') {
+        const text = String(e.message[start].text || '').trimStart()
+        if (text) e.message[start] = { ...e.message[start], text }
+        else e.message.splice(start, 1)
       }
-      // 官方已去掉 @机器人前缀，mentions 中只包含其他成员。
-      // 不能仅因 GROUP_AT_MESSAGE_CREATE 就删除首个 at（可能是全体成员）。
-      e.qqbot_at_normalized = true
     }
+    e.atme = !!(e.qqbot_is_group_at || mentionedSelf || removed ||
+      (e.qqbot_at_normalized && e.atme))
+    if (e.atme) e.atBot = true
+    e.qqbot_at_normalized = true
     e.atall = e.message.some(isAtAll)
 
     const text = e.message
@@ -1707,15 +1761,9 @@ export default class adapterQQBot {
       .join('')
       .trim()
 
-    const mentionText = e.message.filter(item => item?.type === 'at')
-      .map(item => item.text || `@${atTarget(item) || ''}`).join('')
-    let msg = text || String(e.msg || e.raw_message || '').trim() || mentionText
-    const leadingMention = msg.match(/^<@!?([^>]+)>\s*/)
-    if (!e.atme && leadingMention) {
-      e.atme = isGroupAtEvent || selfIds.has(cleanId(leadingMention[1]))
-    }
-    if (leadingMention && selfIds.has(cleanId(leadingMention[1]))) msg = msg.slice(leadingMention[0].length).trim()
-    if (msg) e.raw_message = this.normalizeMsgText(msg)
+    // 只有 @ 自己时不回读 SDK 的 <at,...> 摘要，否则机器人 ID 会重新进入命令。
+    const fallback = e.atme || e.message.some(item => item?.type === 'at') ? '' : e.msg || e.raw_message
+    e.raw_message = this.normalizeMsgText(text || fallback)
     delete e.msg
   }
 
@@ -1723,12 +1771,21 @@ export default class adapterQQBot {
     const base = this.normalizeMsgText(e.raw_message)
     e.raw_message = base
     let msg = base
+    // Miao-Yunzai dealMsg 逐段追加已存在于 base 的文本，包含 @ 时正文可能被拆成多段。
+    const segments = (e.message || []).filter(item => item?.type === 'text').map(item =>
+      String(item.text || '').replace(/^\s*[＃井#]+\s*/, '#').replace(/^\s*[\\*※＊]+\s*/, '*').trim()
+    ).filter(Boolean)
+    let next = 0
 
     Object.defineProperty(e, 'msg', {
       enumerable: true,
       configurable: true,
       get: () => msg,
       set: value => {
+        if (next < segments.length && value === msg + segments[next]) {
+          next++
+          return
+        }
         msg = this.normalizeMsgText(value, base)
       }
     })
@@ -1796,11 +1853,11 @@ export default class adapterQQBot {
   }
 
   getMessageUserOpenid(e) {
-    return String(e.author?.member_openid || e.sender?.member_openid || e.author?.user_openid || e.sender?.user_openid || e.user_id || e.author?.id || '').trim()
+    return String(e.author?.user_openid || e.sender?.user_openid || e.user_openid || e.user_id || e.author?.id || '').trim()
   }
 
   getMessageMemberOpenid(e) {
-    return String(e.author?.member_openid || e.sender?.member_openid || e.sender?.user_openid || e.user_id || '').trim()
+    return String(e.author?.member_openid || e.sender?.member_openid || e.member_openid || e.author?.id || e.user_id || '').trim()
   }
 
   getMemberRole(e) {
@@ -3052,7 +3109,7 @@ export default class adapterQQBot {
   /** 返回结果 */
   returnResult(res) {
     const { timestamp } = res
-    const time = (new Date(timestamp)).getTime()
+    const time = unixTime(timestamp)
     res = {
       ...res,
       rand: 1,
@@ -3125,18 +3182,21 @@ export default class adapterQQBot {
     if (!['group', 'friend', 'c2c'].includes(scene)) return
     const interactionType = Number(event.data?.type ?? event.type)
     // 官方仅要求消息按钮和单聊快捷菜单回调；反馈、授权等互动不是命令。
-    if (Number.isFinite(interactionType) && ![11, 12].includes(interactionType)) return
+    if (Number.isFinite(interactionType) && ![11, 12].includes(interactionType)) {
+      return this.handleNotice(scene === 'group' ? 'notice.group.interaction' : 'notice.friend.interaction',
+        { ...event, member_openid: event.group_member_openid, user_id: event.user_openid, interaction_type: interactionType })
+    }
     const btnId = event.data?.resolved?.button_id
     const btnData = event.data?.resolved?.button_data
     // SDK 将互动事件体的 d.id 存在 notice_id，Gateway 最外层的 id 存在 event_id。
     // PUT /interactions 使用前者；群/C2C 被动消息的 event_id 必须使用后者。
     const interactionId = event.notice_id || event.id
-    const replyEventId = event.event_id
+    const replyEventId = event.event_id || interactionId
     const operatorId = event.operator_id || event.user_openid || event.group_member_openid || event.operator_openid || event.user_id
     const ownCallback = btnId && Bot[this.id]?.callback?.[btnId]
     // 旧消息可能由频道按钮构造器生成；只借用其命令文本，群上下文始终取官方事件。
     const callback = ownCallback || (btnId && Bot[`qg_${this.id}`]?.callback?.[btnId])
-    const groupId = event.group_id || event.group_openid || ownCallback?.group_id
+    const groupId = scene === 'group' ? event.group_openid || event.group_id : undefined
 
     const acknowledge = async code => {
       try {
@@ -3149,13 +3209,17 @@ export default class adapterQQBot {
       }
     }
 
-    if (!operatorId) {
+    if (!operatorId || (scene === 'group' && !groupId)) {
       await acknowledge(1)
       return
     }
 
     let msg = ''
 
+    if (interactionType === 12) {
+      await acknowledge(0)
+      return this.handleNotice('notice.friend.menu', { ...event, user_id: operatorId, feature_id: event.data?.resolved?.feature_id, checked: event.data?.resolved?.checked })
+    }
     if (callback) {
       msg = callback.message || ''
     } else if (btnData) {
@@ -3204,7 +3268,7 @@ export default class adapterQQBot {
       qqbot_callback_group_openid: ownCallback?.group_id,
       qqbot_callback_message: ownCallback?.message,
       message_id: 'event_' + replyEventId,
-      time: Number.isFinite(Date.parse(event.timestamp)) ? Date.parse(event.timestamp) / 1000 : Date.now() / 1000,
+      time: unixTime(event.timestamp ?? event.time),
       user_id: this.formatQQBotId(operatorId),
       user_openid: groupId ? undefined : operatorId,
       member_openid: groupId ? operatorId : undefined,
@@ -3274,7 +3338,7 @@ export default class adapterQQBot {
 
     try {
       if (groupId) {
-        QQBotIdMap.applyStoredMapping(data)
+        if (QQBotIdMap.isGroupEnabled(this.id, groupId)) QQBotIdMap.applyStoredMapping(data)
         await withQQBotAPIContext(data, async () => {
           await emitEvent('message.group', data)
         })

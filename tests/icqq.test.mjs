@@ -1,3 +1,4 @@
+import { management } from '../adapter/QQBot/Official.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -21,7 +22,7 @@ function register (file) {
   const id = '123'
   const bot = { ...empty(), lain: { adapter: new Proxy({}, { get: () => ({}) }) } }
   const vars = {
-    Bot: bot, api, ...onebot, installClient, emitEvent, id, uin: id, avatar: '', username: '', data: {},
+    Bot: bot, info: {}, management, api, ...onebot, installClient, emitEvent, id, uin: id, avatar: '', username: '', data: {},
     Cfg: { Stdin: {}, Adapter: { ComWeChat: {} } }, botInfo: {}, common: { makeForwardMsg: x => x },
     sendMsg: x => x, getUserInfo: () => ({}), QQBotIdMap: { normalizeQQ: x => x }
   }

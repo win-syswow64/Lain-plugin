@@ -113,7 +113,7 @@ token:
       Prefix: true     # 将 /命令转换为 #命令
 ```
 
-`groupAllMsg` 只控制QQ群是否订阅全量消息；`allMsg` 控制的是频道消息范围。两者不要混用。
+`groupAllMsg` 控制本地是否处理未提及机器人的全量群消息；`allMsg` 控制的是频道消息范围。两者不要混用。
 
 ## 消息、Markdown 与媒体
 
@@ -405,7 +405,7 @@ QQBot 将 `GROUP_AT_MESSAGE_CREATE`（群 @ 机器人）和 `GROUP_MESSAGE_CREAT
 
 群 @ 事件自身已经表示“@ 机器人”。适配器会从供插件使用的 `e.message` 中移除机器人自己的 at 段，避免 ICQQ 兼容层再次将它识别成普通 @ 目标；消息正文、`e.atme` 和其他用户的 at 段仍然保留。全量消息不设置 `e.atme`，除非消息内容确实包含机器人 mention。
 
-只有开放平台授予全量群消息权限后，`groupAllMsg` 配置才能收到全量事件。不开启该选项时仍接收群 @ 机器人消息。
+平台权限和群接收范围决定是否推送全量事件。全量与群 @ 都使用 `GROUP_AND_C2C_EVENT (1 << 25)`。显式配置 `groupAllMsg: false` 时，本地只放行群 @ 事件和全量事件中提及本机器人的消息。
 
 ### 事件字段速查
 
