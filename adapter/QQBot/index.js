@@ -1947,7 +1947,10 @@ export default class adapterQQBot {
     const appendMedia = item => { message.push(item); Pieces.push([item]) }
 
     const flushMarkdown = async () => {
-      if (!content && !buttonRows.length) return
+      // 逐段 trim 会剥掉段尾换行把多段文本粘成一行；空白收口只合并多余空行，不裁掉段边界，
+      // 转发节点末尾用于分隔的 \n 也必须原样保留。
+      content = content.replace(/\n{3,}/g, '\n\n')
+      if (!content.trim() && !buttonRows.length) { content = ''; return }
       do {
         const piece = []
         piece.push({ type: 'markdown', content: content || ' ' })
@@ -1973,10 +1976,12 @@ export default class adapterQQBot {
           break
         case 'text':
         case 'forward': {
-          if (!String(i.text || '').trim()) break
-          let text = String(i.text).trim()
+          const raw = String(i.text ?? '')
+          if (i.type === 'forward' ? !raw.trim() : !raw) break
+          // 普通文本保留原文空白（段尾换行是段间分隔符）；转发节点仍按旧行为规范化首尾空白。
+          let text = i.type === 'forward' ? raw.trim() : raw
           text = text.replace('@everyone', 'everyone')
-          const inlineCommands = this.extractMqqapiInlineCommands(text)
+          const inlineCommands = this.extractMqqapiInlineCommands(text, { trim: i.type === 'forward' })
           text = inlineCommands.content
           // 按钮解析会 trim 正文，因此在解析后补回转发节点的分隔换行。
           if (i.type === 'forward' && text) text += '\n'
@@ -2021,7 +2026,7 @@ export default class adapterQQBot {
         case 'markdown':
           {
             const mediaAttachments = []
-            const inlineCommands = this.extractMqqapiInlineCommands(await this.makeMarkdownContent(e, i.data || i, { mediaAttachments }))
+            const inlineCommands = this.extractMqqapiInlineCommands(await this.makeMarkdownContent(e, i.data || i, { mediaAttachments }), { trim: false })
             if (mediaAttachments.length) { await flushMarkdown(); mediaAttachments.forEach(appendMedia) }
             appendText(inlineCommands.content)
             if (inlineCommands.buttons.length) {
@@ -2486,7 +2491,7 @@ export default class adapterQQBot {
   }
 
   /** 从 Markdown 正文提取 mqqapi inlinecmd 链接并保留为底部原生按钮。 */
-  extractMqqapiInlineCommands (content) {
+  extractMqqapiInlineCommands (content, { trim = true } = {}) {
     const buttons = []
     const markdown = String(content || '').replace(
       /\[([^\]]+)\]\s*\(\s*(mqqapi:\/\/aio\/inlinecmd\?[^\s)]+)\s*\)/gi,
@@ -2498,8 +2503,9 @@ export default class adapterQQBot {
       }
     )
 
+    const normalized = markdown.replace(/\n{3,}/g, '\n\n')
     return {
-      content: markdown.replace(/\n{3,}/g, '\n\n').trim(),
+      content: trim ? normalized.trim() : normalized,
       buttons
     }
   }
