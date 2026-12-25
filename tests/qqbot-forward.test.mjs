@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import test from 'node:test'
+import { Sender } from 'qq-group-bot/lib/entries/sender.js'
 import { atTarget, isAtAll } from '../adapter/QQBot/Mentions.js'
 import { isCardMessage } from '../adapter/QQBot/Card.js'
 import { getMessagePolicy, getMessageVariants, getSmallSetting, withMicroKeyboard } from '../adapter/QQBot/MessagePolicy.js'
@@ -30,7 +31,7 @@ const methods = [
   'async makeMarkdownSegment(e, data, options = {}) {',
   'async makeMarkdownMessage(e, data, options = {}) {',
   'parseMqqapiInlineCommand (link) {',
-  'extractMqqapiInlineCommands (content) {',
+  'extractMqqapiInlineCommands (',
   'HandleURL(msg) {'
 ].map(start => extract(source, `  ${start}`, '\n  }')).join('\n')
 const Harness = new Function('common', 'Bot', 'Cfg', 'getSmallSetting', 'getMessagePolicy', 'withMicroKeyboard', 'isAtAll', 'atTarget', 'isCardMessage', `
@@ -144,4 +145,50 @@ test('raw, template and legacy formats preserve forwarded node boundaries', asyn
   assert.deepEqual(template[0].params, [{ key: 'body', values: ['甲\n乙'] }])
   const legacy = getMessageVariants(message, getMessagePolicy({ markdown: 'legacy' }), true)[0].message
   assert.deepEqual(legacy, [{ type: 'text', text: '甲\n乙' }])
+})
+
+test('standard sends preserve text and Markdown boundaries in groups and private chats', async () => {
+  const adapter = harness()
+  const parts = ['甲\n', text('乙'), '\n', { type: 'markdown', content: '丙\n' }, text('  丁 '), '戊']
+  for (const context of [{ group_id: 'group' }, {}]) {
+    const { Pieces } = await adapter.getQQBot(parts, context)
+    assert.deepEqual(Pieces, [[{ type: 'markdown', content: '甲\n乙\n丙\n  丁 戊' }]])
+  }
+})
+
+test('standard sends normalize blank lines after joining without sending empty media neighbours', async () => {
+  const adapter = harness()
+  const file = { type: 'file', file: 'file.txt', name: 'file.txt' }
+  const { Pieces } = await adapter.getQQBot([' \n', file, '\n\t', file, '甲\n\n', '\n\n乙'], {})
+  assert.deepEqual(Pieces, [[file], [file], [{ type: 'markdown', content: '甲\n\n乙' }]])
+  assert.deepEqual((await adapter.getQQBot(['\n', ' \t'], {})).Pieces, [])
+})
+
+test('inline commands keep text separators and use the standard placeholder for a keyboard alone', async () => {
+  const adapter = harness()
+  const { Pieces } = await adapter.getQQBot([text('甲\n' + inline), '乙'], {})
+  assert.equal(Pieces[0][0].content, '甲\n乙')
+  assert.equal(Pieces[0][1].content.rows[0].buttons[0].input, '#绑定')
+  const only = await adapter.getQQBot([text('\n' + inline + '\n')], {})
+  assert.equal(only.Pieces[0][0].content, ' ')
+  assert.equal(only.Pieces[0][1].type, 'keyboard')
+})
+
+test('group and C2C SDK payloads preserve lines through raw, template and legacy fallback', async () => {
+  for (const group of [true, false]) {
+    const parts = ['甲\n', text('乙\n'), { type: 'markdown', content: '丙' }]
+    const { Pieces } = await harness().getQQBot(parts, group ? { group_id: 'x' } : {})
+    const policy = { mode: 'raw', templateId: 'a', keys: ['first', 'rest'] }
+    const variants = getMessageVariants(Pieces[0], policy, group)
+    assert.deepEqual(variants.map(v => v.mode), ['raw', 'template', 'legacy'])
+    for (const variant of variants) {
+      const sender = new Sender({}, group ? '/v2/groups/x' : '/v2/users/x', variant.message)
+      await sender.processMessage()
+      const payload = sender.messagePayload
+      const content = variant.mode === 'legacy' ? payload.content
+        : variant.mode === 'raw' ? payload.markdown.content
+          : payload.markdown.params.flatMap(i => i.values).join('\n')
+      assert.equal(content, '甲\n乙\n丙', variant.mode)
+    }
+  }
 })

@@ -174,6 +174,13 @@ export function installQQBotAPIPolicy (sdk, refreshToken, wait = ms => new Promi
         ['post', 'put', 'patch'].includes(method) ? args[2] : args[1]
       const path = method === 'request' ? config?.url : args[0]
       const verb = method === 'request' ? config?.method || 'GET' : method
+      // The bundled SDK still exposes channel schedules and guild-wide announcement writes.
+      const route = String(path || '').replace(/^https?:\/\/[^/]+/i, '').split(/[?#]/)[0]
+      if (/^\/channels\/[^/]+\/schedules(?:\/[^/]+)?\/?$/.test(route) ||
+        (verb.toUpperCase() === 'POST' && /^\/guilds\/[^/]+\/announces\/?$/.test(route)) ||
+        (verb.toUpperCase() === 'DELETE' && /^\/guilds\/[^/]+\/announces\/[^/]+\/?$/.test(route))) {
+        throw Object.assign(new Error('QQ 开放平台已下线该频道接口'), { code: 'QQBOT_API_RETIRED' })
+      }
       const restricted = getAPI(verb, path)
       try {
         const body = method === 'request' ? config?.data : args[1]

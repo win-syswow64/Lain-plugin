@@ -2,9 +2,35 @@
 
 本文按 QQ 机器人官方“启动接入”文档同步，并补充 Lain-plugin 当前支持的群聊、C2C 私聊和配置方式。
 
-> 本文于 **2026-12-22** 对照官方[变更记录](https://bot.q.qq.com/wiki/develop/api-v2/changelog.html)核对，已适配 **2026-11-17** 的群消息私聊回复与回复限制调整，以及 **2026-11-27** 的群撤回错误码更新。此前的用户资料、昵称、头像、群内昵称及群统一标识更新继续支持。接入流程见官方[启动接入](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/getting-started.html)。
+> 本文于 **2026-12-25** 对照官方[变更记录](https://bot.q.qq.com/wiki/develop/api-v2/changelog.html)核对，已适配 **2026-11-17** 的群消息私聊回复与回复限制调整，以及 **2026-11-27** 的群撤回错误码更新。此前的用户资料、昵称、头像、群内昵称及群统一标识更新继续支持。接入流程见官方[启动接入](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/getting-started.html)。
 
 ## 2026 年 12 月更新
+
+### 戳一戳与 ICQQ
+
+[全量群消息](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_message_create.html)、[群 @ 消息](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_at_message_create.html)和[单聊消息](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/c2c_message_create.html)中的 `message_type=104` 转为通知。戳一戳文案不进入命令匹配。显式设置 `groupAllMsg: false` 时，全量推送中只处理戳到本机器人的事件。
+
+| 事件 | operator_id | target_id | user_id |
+| --- | --- | --- | --- |
+| `notice.group.poke` | 发起群员 | 被戳群员 | 与 target_id 相同 |
+| `notice.friend.poke` | 发起人 | 被戳者 | 私聊好友 |
+
+判断机器人是否被戳使用 `e.target_id === e.self_id`。群成员的 `bot` 表示机器人身份，`is_you` 才表示当前机器人。已有绑定按账号和群转换，未绑定的成员保留带应用前缀的 OpenID。原始双方资料保存在 `e.nudge.from`、`e.nudge.to`，原始消息保存在 `e.qqbot_payload`。
+
+```js
+// 在 Miao-Yunzai 的 notice.group.poke 处理函数中
+if (e.target_id === e.self_id) {
+  await e.reply('收到啦')
+}
+```
+
+`e.reply` 使用本次消息 ID 被动回复，受官方消息时效及权限限制。官方文档未提供主动戳人接口，QQBot 的 `group.pokeMember()` 返回 `false`。
+
+### 已下线接口
+
+12 月 23 日下线的频道日程列表、详情、创建、修改、删除，以及此前下线的频道公告创建和删除请求，均在适配器中以 `QQBOT_API_RETIRED` 拒绝。子频道公告与 QQ 群公告查询保留。
+
+### 自动建议与权限通知
 
 按 12 月 11 日、18 日的官方变更适配。[单聊自动建议](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages.post.html)支持文本和 Markdown，每条消息 1 至 3 项，每项最多 20 个字符。点击建议会向机器人发送文本。原有按钮、键盘和按钮扩展加载方式保持不变。
 
@@ -38,7 +64,7 @@ const { admin_permissions } = await e.group.getBotState()
 | GROUP_MEMBER_ROLE_CHANGE | notice.group.admin |
 | GROUP_BOT_PERMISSION_CHANGE | notice.group.permission_change |
 
-变更会清除对应的群状态缓存。原始字段保留在事件中。群接收范围通知和机器人进群通知可用 e.reply 复用官方事件 ID。已下线的 GROUP_MSG_RECEIVE、GROUP_MSG_REJECT 仅保留旧 SDK 兼容监听。
+变更会清除对应的群状态缓存。原始字段保留在事件中。群接收范围通知和机器人进群通知可用 e.reply 复用官方事件 ID。群接收范围统一使用 `GROUP_BOT_RECV_SCOPE_CHANGE`，忽略已下线的 `GROUP_MSG_RECEIVE` 和 `GROUP_MSG_REJECT`。好友接收开关仍然有效。
 
 按[调用指南](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/api-call-guide.html)，40011027 触发一次凭证刷新。50000000 至 59999999 仅对查询和具有 msg_id、msg_seq 的消息按指数退避加随机延时重试，合计最多重试 3 次。原请求保持去重键，普通限流、权限拒绝和结果未知的超时不自动重发。
 

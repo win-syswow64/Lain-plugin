@@ -319,9 +319,7 @@ export default class QQSDK {
       'notice.friend.increase',
       'notice.friend.decrease',
       'notice.friend.receive_open',
-      'notice.friend.receive_close',
-      'notice.group.receive_open',
-      'notice.group.receive_close'
+      'notice.friend.receive_close'
     ]) {
       QQSDK.wrapNoticeEventId(eventName)
     }
@@ -334,6 +332,8 @@ export default class QQSDK {
     if (!dispatchEvent || dispatchEvent._lainEventTypeWrapped) return
 
     const wrapped = function (event, wsRes) {
+      // 旧 SDK 仍识别下线事件，不能再将其转发到兼容通知或通用消息监听器。
+      if (event === 'GROUP_MSG_RECEIVE' || event === 'GROUP_MSG_REJECT') return
       if ((/^(CHANNEL_|GUILD_)/.test(event) || ['GROUP_AT_MESSAGE_CREATE', 'GROUP_MESSAGE_CREATE', 'C2C_MESSAGE_CREATE',
         'GROUP_ADD_ROBOT', 'GROUP_DEL_ROBOT', 'GROUP_MEMBER_ADD', 'GROUP_MEMBER_REMOVE',
         'FRIEND_ADD', 'FRIEND_DEL', 'C2C_MSG_RECEIVE', 'C2C_MSG_REJECT', 'SUBSCRIBE_MESSAGE_STATUS',
@@ -378,6 +378,8 @@ export default class QQSDK {
 
     const wrapped = function (event, payload) {
       payload = payload || {}
+      // 戳一戳是通知，跳过旧解析器的文本、@ 和附件转换。
+      if (Number(payload.message_type) === 104) return { ...payload, qqbot_payload: payload }
       // Message.parse 会删除 payload.mentions。保留官方 is_you 与群成员 OpenID，
       // 并让旧 SDK 的 <@!id> 解析器也能按 member_openid 查找。
       const original = payload

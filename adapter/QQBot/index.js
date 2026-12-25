@@ -57,9 +57,10 @@ export default class adapterQQBot {
     if (!start) this.StartBot()
   }
 
-  async StartBot() {
+  registerMessageListeners () {
     /** 群消息 */
     this.sdk.on('message.group', async (data) => {
+      if (Number(data.qqbot_payload?.message_type ?? data.message_type) === 104) return this.handlePoke(data, true)
       if (this.config.groupAllMsg === false && data.qqbot_event_type === 'GROUP_MESSAGE_CREATE') {
         const probe = { ...data, message: [...(data.message || [])] }
         this.normalizeIncomingMessage(probe, data.self_id)
@@ -78,6 +79,7 @@ export default class adapterQQBot {
     })
     /** 私聊消息 */
     this.sdk.on('message.private.friend', async (data) => {
+      if (Number(data.qqbot_payload?.message_type ?? data.message_type) === 104) return this.handlePoke(data, false)
       if (await this.isDuplicateMessage(data, 'private')) return
       data = await this.message(data)
       if (data) {
@@ -88,7 +90,10 @@ export default class adapterQQBot {
         })
       }
     })
+  }
 
+  async StartBot() {
+    this.registerMessageListeners()
     /** 用户申请加入机器人所在群，转换为 YunZai/icqq request.group.add 事件。 */
     this.sdk.on('request.group.add', async data => {
       await this.handleGroupJoinRequest(data)
@@ -110,8 +115,6 @@ export default class adapterQQBot {
       'notice.group.increase',
       'notice.group.decrease',
       ...Object.values(groupEvents),
-      'notice.group.receive_open',
-      'notice.group.receive_close',
       'notice.friend.increase',
       'notice.friend.decrease',
       'notice.friend.receive_open',
@@ -228,6 +231,76 @@ export default class adapterQQBot {
     /** 重启 */
     await common.init('Lain:restart:QQBot')
     return `QQBot：[${username}(${this.id})] 连接成功!`
+  }
+
+  /** ICQQ 群戳一戳的 user_id 是目标。私聊中 user_id 始终是会话好友。 */
+  async handlePoke (data, group) {
+    const raw = data.qqbot_payload || data
+    const { nudge, group_openid: gid, id: messageId } = raw
+    const { from, to } = nudge || {}
+    const key = group ? 'member_openid' : 'user_openid'
+    const readId = user => String(user?.[key] || user?.id || '').trim()
+    const source = readId(from) || readId(raw.author)
+    const target = readId(to)
+    if (!source || !target || !messageId || (group && !gid)) return false
+
+    const state = group && this.groupBotStateCache.get(gid)
+    const selfMember = state?.expires > Date.now() && state.value?.member_openid
+    const isSelf = (user, id) => user?.is_you != null
+      ? user.is_you === true || user.is_you === 'true'
+      : id === selfMember || id === this.id || id === String(Bot[this.id]?.tiny_id ?? '')
+    const fromSelf = isSelf(from, source)
+    // C2C 只有两方，官方示例不提供 is_you，author 是发起消息的好友。
+    const toSelf = group ? isSelf(to, target) : !fromSelf && source !== target
+    if (group && this.config.groupAllMsg === false && raw.qqbot_event_type === 'GROUP_MESSAGE_CREATE' && !toSelf) return false
+    const scene = group ? 'group' : 'friend'
+    const peer = fromSelf ? target : source
+    if (await this.isDuplicateMessage({ id: messageId, group_openid: gid, author: { user_openid: peer } }, 'poke.' + scene)) return false
+
+    const fromProfile = { ...(readId(raw.author) === source ? raw.author : {}), ...from, [key]: source }
+    const toProfile = { ...to, [key]: target }
+    const user = group ? target : peer
+    const notice = {
+      post_type: 'notice', notice_type: scene, sub_type: 'poke', adapter: 'QQBot',
+      bot: Bot[this.id], self_id: this.id, uin: this.id, time: unixTime(raw.timestamp),
+      user_id: group && toSelf ? this.id : this.formatQQBotId(user),
+      operator_id: fromSelf ? this.id : this.formatQQBotId(source),
+      operator_openid: source, target_openid: target,
+      action: nudge.action || '戳一戳', suffix: nudge.suffix || '', nudge,
+      message_id: messageId, event_id: data.event_id, qqbot_event_type: raw.qqbot_event_type,
+      qqbot_message_type: 104, raw, qqbot_payload: raw
+    }
+    if (group) {
+      this.profilesAPI.observeGroup(gid, raw)
+      this.membersAPI.observe(gid, fromProfile)
+      this.membersAPI.observe(gid, toProfile)
+      notice.group_openid = gid
+      notice.union_group_openid = raw.union_group_openid
+      notice.member_openid = target
+      notice.group_id = this.formatQQBotId(gid)
+      notice.group = this.pickGroup(gid, { messageId })
+      notice.reply = msg => this.sendGroupMsg(gid, msg, { messageId })
+      QQBotIdMap.applyQQBotGroupNoticeMapping(notice)
+      if (fromSelf) notice.operator_id = notice.self_id
+      if (toSelf) notice.user_id = notice.self_id
+      notice.target_id = notice.user_id
+      notice.member = this.pickMember(gid, target)
+      notice.member.group_id = notice.group_id
+      notice.member.user_id = notice.user_id
+      notice.member.info = { ...notice.member.info, group_id: notice.group_id, user_id: notice.user_id }
+    } else {
+      this.profilesAPI.observeUser(peer, fromSelf ? toProfile : fromProfile)
+      notice.user_openid = peer
+      notice.friend = this.pickFriend(peer, { messageId })
+      notice.reply = msg => this.sendFriendMsg(peer, msg, { messageId })
+      QQBotIdMap.applyPrivateNoticeMapping(notice)
+      notice.operator_id = fromSelf ? notice.self_id : notice.user_id
+      notice.target_id = toSelf ? notice.self_id : notice.user_id
+    }
+    await Bot.emit('notice.' + scene + '.poke', notice)
+    await Bot.emit('notice.' + scene, notice)
+    await Bot.emit('notice', notice)
+    return notice
   }
 
   /** 将 QQBot 群/C2C 通知转换为 YunZai/OneBot 通知事件 */
@@ -517,7 +590,7 @@ export default class adapterQQBot {
       sendFile: async (file, name) => await this.sendGroupFile(groupID, file, name),
       pickMember: (userID) => this.pickMember(groupID, userID),
       /** 戳一戳 */
-      pokeMember: async (operatorId) => '',
+      pokeMember: async () => false,
       /** 禁言。time 为秒数，传 0 可解除禁言。 */
       muteMember: async (userId, time) => await this.setGroupMemberMute(groupID, userId, time),
       /** 查询群禁言状态（含当前被禁言成员）。 */
@@ -1950,7 +2023,11 @@ export default class adapterQQBot {
       // 逐段 trim 会剥掉段尾换行把多段文本粘成一行；空白收口只合并多余空行，不裁掉段边界，
       // 转发节点末尾用于分隔的 \n 也必须原样保留。
       content = content.replace(/\n{3,}/g, '\n\n')
-      if (!content.trim() && !buttonRows.length) { content = ''; return }
+      // 仅有按钮时沿用单空格占位，避免把提取按钮后剩下的换行发给客户端。
+      if (!content.trim()) {
+        content = ''
+        if (!buttonRows.length) return
+      }
       do {
         const piece = []
         piece.push({ type: 'markdown', content: content || ' ' })

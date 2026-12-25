@@ -1,3 +1,5 @@
+import { GROUP_REPLY_WINDOW_SECONDS } from '../adapter/QQBot/ReplyPolicy.js'
+import { installQQBotAPIPolicy } from '../adapter/QQBot/APIPolicy.js'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import fs from 'node:fs'
@@ -31,7 +33,7 @@ QQBotIdMap.saveSoon = () => {}
 const src = read('index.js')
 const Adapter = compile(src.slice(src.indexOf('const MESSAGE_CACHE_TTL')).replace('export default class', 'return class'), {
   ...official, ...mentions, QQBotIdMap, GroupMembers, QQBotProfiles, profileFields, redis, Bot,
-  common: log, lain: log, logger: log, Cfg: { Other: {} }, installQQBotAPIPolicy () {}
+  GROUP_REPLY_WINDOW_SECONDS, common: log, lain: log, logger: log, Cfg: { Other: {} }, installQQBotAPIPolicy () {}
 })
 const adapter = new Adapter(sdk, true)
 adapter.msg_count = async () => {}
@@ -168,4 +170,122 @@ test('a stale member list cannot resurrect a removed member', async () => {
   await assert.rejects(result, /已变更/)
   assert(!members.cache.has('room'))
   assert(!members.observed.has('room:member'))
+})
+
+function pokeFixture (group = true) {
+  const key = group ? 'member_openid' : 'user_openid'
+  const from = { [key]: 'alice', username: 'Alice', member_nickname: 'A' }
+  const to = { [key]: 'robot', username: 'Bot', ...(group && { is_you: true, bot: true }) }
+  return {
+    id: 'poke', timestamp: '2026-12-24T21:53:39+08:00', content: '#不应执行', author: from,
+    ...(group && { group_openid: 'room' }), message_type: 104, nudge: { from, to, action: '戳一戳' }
+  }
+}
+
+test('SDK routes group and C2C nudges exclusively to ICQQ notices with passive replies', async () => {
+  const emitted = []
+  const replies = []
+  Bot.emit = (name, e) => emitted.push([name, e])
+  const client = new Adapter(sdk, true)
+  client.config.groupAllMsg = false
+  client.sendGroupMsg = (...args) => replies.push(args)
+  client.sendFriendMsg = (...args) => replies.push(args)
+  const listeners = {}
+  client.sdk = { on (name, fn) { listeners[name] = fn } }
+  client.registerMessageListeners()
+  const payload = pokeFixture()
+  await listeners['message.group'](dispatch('GROUP_MESSAGE_CREATE', payload))
+  await listeners['message.group'](dispatch('GROUP_AT_MESSAGE_CREATE', payload))
+  assert.deepEqual(emitted.map(([name]) => name), ['notice.group.poke', 'notice.group', 'notice'])
+  const e = emitted[0][1]
+  assert.equal(e.operator_id, '123-alice')
+  assert.equal(e.target_id, e.self_id)
+  assert.equal(e.user_id, e.target_id)
+  assert.equal(e.member.info.user_id, e.target_id)
+  assert.equal(e.action, '戳一戳')
+  assert.equal(e.suffix, '')
+  assert.equal(e.message, undefined)
+  assert.equal(e.time, Date.parse(payload.timestamp) / 1000)
+  assert.equal(e.event_id, 'outer')
+  assert.equal(client.membersAPI.peek('room', 'alice').card, 'A')
+  await e.reply('group')
+  await listeners['message.private.friend'](dispatch('C2C_MESSAGE_CREATE', pokeFixture(false)))
+  const dm = emitted[3][1]
+  assert.equal(emitted[3][0], 'notice.friend.poke')
+  assert.equal(dm.operator_id, '123-alice')
+  assert.equal(dm.user_id, dm.operator_id)
+  assert.equal(dm.target_id, dm.self_id)
+  await dm.reply('dm')
+  assert.deepEqual(replies, [['room', 'group', { messageId: 'poke' }], ['alice', 'dm', { messageId: 'poke' }]])
+})
+
+test('nudge respects group scope, another bot, malformed targets and group-specific QQ bindings', async t => {
+  const prev = QQBotIdMap.data
+  t.after(() => { QQBotIdMap.data = prev; delete Bot[11111] })
+  QQBotIdMap.data = {
+    ...prev, enabled_groups: { 123: { '123-room': { enabled: true } } },
+    bots: { 123: { qq_self_id: 11111 } }, groups: { 123: { '123-room': { group_qq: 22222 } } },
+    users: { 123: {
+      '123-alice': { qq: 33333, groups: { '123-room': {} } },
+      '123-robot': { qq: 44444, groups: { '123-other': {} } }
+    } }
+  }
+  const client = new Adapter(sdk, true)
+  const payload = pokeFixture()
+  payload.nudge.to.is_you = false
+  const receive = () => client.handlePoke(dispatch('GROUP_MESSAGE_CREATE', payload), true)
+  client.config.groupAllMsg = false
+  assert.equal(await receive(), false)
+  client.config.groupAllMsg = true
+  const event = await receive()
+  assert.equal(event.group_id, 22222)
+  assert.equal(event.operator_id, 33333)
+  assert.equal(event.target_id, '123-robot')
+  payload.id = 'another'
+  payload.nudge.to.is_you = true
+  const self = await receive()
+  assert.equal(self.target_id, 11111)
+  assert.equal(self.user_id, self.self_id)
+  delete payload.nudge.to
+  assert.equal(await receive(), false)
+})
+
+test('retired events and routes never reach SDK consumers or HTTP, live announcements still work', async () => {
+  for (const type of ['GROUP_MSG_RECEIVE', 'GROUP_MSG_REJECT']) {
+    const trap = () => assert.fail(type)
+    sdk.on(EventIndex.QQEvent[type], trap)
+    sdk.dispatchEvent(type, { id: 'gone', d: { group_openid: 'g' } })
+    sdk.off(EventIndex.QQEvent[type], trap)
+  }
+  const calls = []
+  const request = Object.fromEntries(['get', 'post', 'patch', 'delete', 'request'].map(method =>
+    [method, async path => { calls.push(path); return { data: {} } }]))
+  installQQBotAPIPolicy({ request })
+  const path = '/channels/c/schedules'
+  for (const result of [request.get(path), request.post(path), request.get(path + '/a'),
+    request.patch(path + '/a'), request.delete(path + '/a'), request.post('/guilds/g/announces'),
+    request.request({ method: 'DELETE', url: 'https://api.bot.qq.com/guilds/g/announces/m?test=1' })]) {
+    await assert.rejects(result, { code: 'QQBOT_API_RETIRED' })
+  }
+  await request.get('/v2/groups/g/announces')
+  await request.post('/channels/c/announces')
+  assert.deepEqual(calls, ['/v2/groups/g/announces', '/channels/c/announces'])
+})
+
+test('private nudge maps only the friend binding and preserves the reply OpenID', async t => {
+  const prev = QQBotIdMap.data
+  t.after(() => { QQBotIdMap.data = prev; delete Bot[11111] })
+  QQBotIdMap.data = {
+    ...prev, bots: { 123: { qq_self_id: 11111 } },
+    users: { 123: { '123-alice': { qq: 33333, c2c: true } } }
+  }
+  const client = new Adapter(sdk, true)
+  const payload = { ...pokeFixture(false), id: 'dm-mapped' }
+  const notice = await client.handlePoke(dispatch('C2C_MESSAGE_CREATE', payload), false)
+  assert.equal(notice.user_id, 33333)
+  assert.equal(notice.operator_id, 33333)
+  assert.equal(notice.target_id, 11111)
+  assert.equal(notice.friend.user_id, 33333)
+  client.sendFriendMsg = (...args) => args
+  assert.deepEqual(await notice.reply('ok'), ['alice', 'ok', { messageId: payload.id }])
 })
